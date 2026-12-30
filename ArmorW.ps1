@@ -12,23 +12,33 @@
     Impacto é o risco de quebrar algo ao aplicar, não a gravidade da falha. Comece pelo Baixo, use a
     máquina por alguns dias e só então suba um nível.
 
-    Antes de mudar qualquer coisa, grava o estado atual em C:\Temp\Hardening\<data-hora>. Cada execução gera
-    um relatório em Excel com a data no nome: o Check mostra como a máquina está, e o Apply compara como estava
-    com como ficou. Tudo o que ele faz, inclusive o motivo de cada erro, fica em execution.log (RFC 5424).
+    A ordem é Check, Analyze, Apply e, se precisar, Restore:
+      Check    mede a adesão e salva o backup da máquina como está.
+      Analyze  mostra o que mudaria e o que pode quebrar. Não muda nada.
+      Apply    aplica. Não cria backup: usa o do Check. Se não houver um, salva antes de mudar.
+      Restore  volta a máquina para o Check escolhido.
+
+    Para aplicar em camadas (Baixo, depois Médio), rode um Check antes de cada nível, já com a máquina
+    reiniciada. Sem ele, o Restore desfaz os dois níveis juntos.
+
+    Tudo fica em C:\Temp\Hardening. O relatório é um Excel por dia, <máquina>-DD-MM-AAAA.xlsx, que cresce a cada
+    execução: hora, o que foi feito e como a adesão mudou. O motivo de cada erro fica em execution.log (RFC 5424).
 
     AVISO: aplicar estes controles sem os devidos testes é por conta e risco de quem executa. Os autores e
     colaboradores não se responsabilizam por nenhum problema causado pela aplicação.
 
     ENGLISH: UNDER TESTING, not validated for production use yet. Run it without parameters for the interactive
-    mode, or use -Action Check, Analyze, Simulate, Apply or Restore. Impact is the risk of breaking something
-    when a control is applied. The state is saved before any change, every run creates one Excel report, and
+    mode, or use -Action Check, Analyze, Apply or Restore, in this order. Check measures compliance and saves the
+    backup, Analyze shows what would change and what may break, Apply changes the machine, and Restore goes back to
+    a Check. To be able to undo a single level, run Check before applying each one. Impact is the risk of breaking
+    something when a control is applied. There is one Excel report per day, <machine>-DD-MM-YYYY.xlsx, and
     execution.log keeps the reason of each error. Applying these controls without proper testing is at the sole
     risk of whoever runs them; the authors and contributors are not liable for any problem.
 
 .PARAMETER Action
-    Menu (padrão, o modo interativo), Check (verificar), Analyze (analisar), Simulate (simular), Apply (aplicar) ou
-    Restore (restaurar). Analyze só lê: procura nesta máquina quem depende do que cada controle muda e
-    sugere o que pôr em -Exclude.
+    Menu (padrão, o modo interativo), Check (verificar e salvar o backup), Analyze (analisar), Apply (aplicar) ou
+    Restore (restaurar). O Analyze só lê: mostra o valor atual e o novo de cada controle, procura nesta máquina
+    quem depende do que ele muda e sugere o que pôr em -Exclude.
 .PARAMETER Level
     Low (baixo), Medium (médio), High (alto), Critical (crítico). Aceita mais de um, separados por vírgula.
 .PARAMETER Full
@@ -38,14 +48,14 @@
 .PARAMETER Exclude
     Não aplica estes controles.
 .PARAMETER ExportGpo
-    Com Simulate ou Apply: gera também um XML com os controles escolhidos, para servir de guia na criação de uma GPO.
+    Com Analyze ou Apply: gera também um XML com os controles escolhidos, para servir de guia na criação de uma GPO.
 .PARAMETER Days
     Quantos dias de log o Analyze olha. Padrão: 7. Use 35 para alcançar um fechamento de mês.
 .PARAMETER Role
     Auto (padrão) escolhe os controles pela versão exata do Windows e para se não houver. Para escolher
     por sua conta: DC2019 (controlador de domínio), MS2012, MS2016, MS2019, MS2022 (servidor membro) ou W11.
 .PARAMETER Backup
-    Nome da pasta de backup a restaurar (ex.: 20261228-213000), ou "latest", o último.
+    Para qual backup voltar: o nome da pasta (ex.: 20261228-213000), ou "latest", o Check anterior ao último Apply.
 .PARAMETER BackupPath
     Onde guardar backups, relatórios e registro. Padrão: C:\Temp\Hardening.
 .PARAMETER AdministratorName
@@ -71,9 +81,7 @@
 .EXAMPLE
     .\ArmorW.ps1 -Action Check
 .EXAMPLE
-    .\ArmorW.ps1 -Action Analyze -Level Medium
-.EXAMPLE
-    .\ArmorW.ps1 -Action Simulate -Level Low,Medium -ExportGpo
+    .\ArmorW.ps1 -Action Analyze -Level Low,Medium -Exclude 9.1.4 -ExportGpo
 .EXAMPLE
     .\ArmorW.ps1 -Action Apply -Level Low -Exclude 9.1.4 -Yes
 .EXAMPLE
@@ -90,7 +98,7 @@
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
-    [ValidateSet('Menu', 'Check', 'Analyze', 'Simulate', 'Apply', 'Restore')]
+    [ValidateSet('Menu', 'Check', 'Analyze', 'Apply', 'Restore')]
     [string]$Action = 'Menu',
     [string[]]$Level = @(),
     [switch]$Full,
@@ -129,7 +137,7 @@ if ('ã'.Length -ne 1 -and -not (Test-Path -Path 'variable:script:Relido')) {
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$script:Versao = '0.13.0'
+$script:Versao = '0.14.0'
 
 # Português no Windows em português, inglês em qualquer outro; -Language escolhe na mão.
 $script:Ingles = if ($Language -eq 'Auto') { $PSUICulture -notlike 'pt*' } else { $Language -eq 'en-US' }
@@ -152,7 +160,7 @@ $script:NiveisIngles = @{ baixo = 'Low'; medio = 'Medium'; alto = 'High'; critic
 # Situação, resultado e parecer são comparados em português no código inteiro; a tradução é só ao mostrar
 $script:NomesIngles = @{
     baixo = 'low'; medio = 'medium'; alto = 'high'; critico = 'critical'; todos = 'all'; RESUMO = 'SUMMARY'
-    'Aplicado' = 'Applied'; 'Restaurado' = 'Restored'; 'Já conforme' = 'Already compliant'; 'Seria aplicado' = 'Would be applied'; 'Não aplicado' = 'Not applied'; 'Falhou' = 'Failed'
+    'Aplicado' = 'Applied'; 'Restaurado' = 'Restored'; 'Já conforme' = 'Already compliant'; 'Execuções' = 'Runs'; 'Mudanças' = 'Changes'; 'Análise' = 'Analysis'; 'Controles' = 'Controls'; 'Não aplicado' = 'Not applied'; 'Falhou' = 'Failed'
     'Não se aplica' = 'Not applicable'; 'Conferir à mão' = 'Check manually'; 'Corrigir à mão' = 'Fix manually'
     'Falta parâmetro' = 'Missing parameter'; 'Só por GPO' = 'GPO only'; 'Erro de leitura' = 'Read error'
     'Uso observado' = 'Usage found'; 'Confirmar antes' = 'Confirm first'; 'Não verificado' = 'Not checked'; 'Nenhum sinal' = 'No sign of use'
@@ -164,6 +172,7 @@ function Get-Nome {
     if ($script:Ingles -and $script:NomesIngles.ContainsKey($Codigo)) { return $script:NomesIngles[$Codigo] }
     return $Codigo
 }
+$script:NomesAcao = @{ check = 'Check'; analyze = 'Analyze'; apply = 'Apply'; restore = 'Restore' }
 $script:Cores = @{ baixo = 'Green'; medio = 'Yellow'; alto = 'DarkYellow'; critico = 'Red' }
 $script:TiposValor = @{
     REG_DWORD = 'DWord'; REG_QWORD = 'QWord'; REG_SZ = 'String'
@@ -256,9 +265,10 @@ function Write-Registro {
     param([string]$Evento, [string]$Gravidade, [string]$Texto, $Campos = @{})
     if (-not $script:ExecutionLog) { return }
     $linha = Format-Log $Evento $Gravidade $Texto $Campos
-    # Um coletor pode estar lendo o arquivo neste instante: insiste um pouco, mas só na primeira falha
+    # Out-File, e não Add-Content: no 5.1 o Add-Content não grava enquanto um coletor está lendo o arquivo.
+    # Se outro programa travar a escrita, insiste um pouco, mas só na primeira falha.
     foreach ($espera in $(if ($script:LogFalhou) { 0 } else { 100, 100, 200, 400, 0 })) {
-        try { Add-Content -LiteralPath $script:ExecutionLog -Value $linha -Encoding UTF8; return }
+        try { Out-File -LiteralPath $script:ExecutionLog -InputObject $linha -Append -Encoding UTF8; return }
         catch { Start-Sleep -Milliseconds $espera }
     }
     if (-not $script:LogFalhou) { Write-Tela (Select-Texto "Não consegui escrever em $script:ExecutionLog. A execução segue, mas o registro ficará incompleto." "Could not write to $script:ExecutionLog. The run goes on, but the log will be incomplete.") -Erro }
@@ -289,11 +299,12 @@ function Get-CausaErro {
     }
     $numero = $Erro.Exception.HResult
     $tipo = "$($Erro.CategoryInfo.Category) $($Erro.CategoryInfo.Reason)"
-    # -2147024784: disco cheio. -2147024864 e -2147024863: arquivo em uso
+    # -2147024784: disco cheio. -2147024864 e -2147024863: arquivo em uso. -2147024713: idem, quando o
+    # Move-Item -Force não consegue tirar o antigo do lugar
     $codigo, $motivo, $solucao = if ($numero -eq -2147024784) {
         'DISK_FULL', (Select-Texto 'O disco está cheio.' 'The disk is full.'), (Select-Texto 'Libere espaço, ou use -BackupPath em outro disco, e rode de novo.' 'Free up space, or use -BackupPath on another disk, and run it again.')
     }
-    elseif ($numero -in -2147024864, -2147024863) {
+    elseif ($numero -in -2147024864, -2147024863, -2147024713) {
         'FILE_IN_USE', (Select-Texto 'Outro programa está com o arquivo aberto.' 'Another program has the file open.'), (Select-Texto 'Feche o Excel ou o programa que está usando o arquivo e rode de novo.' 'Close Excel or the program using the file and run it again.')
     }
     elseif ($tipo -match 'PermissionDenied|SecurityError|UnauthorizedAccess|SecurityException') {
@@ -463,7 +474,7 @@ function Test-Requisito {
 
     $nome = (Get-SistemaLocal).Nome
     $perfis = @($script:Perfis.Keys | ForEach-Object { $_.ToUpper() }) -join ', '
-    $lista += & $novo 'UNSUPPORTED_SYSTEM' $PerfilEscolhido $(if ($script:Ingles) { "There are no controls for this system: $nome. Available: $(@($script:Perfis.Values) -join '; ')." } else { "Não há controles para este sistema: $nome. Há para: $(@($script:Perfis.Values) -join '; ')." }) (Select-Texto "Cada Windows tem os seus controles e valores. Para usar os de outro mesmo assim, simule antes com -Role $perfis." "Each Windows version has its own controls and values. To use the ones of another version anyway, simulate first with -Role $perfis.")
+    $lista += & $novo 'UNSUPPORTED_SYSTEM' $PerfilEscolhido $(if ($script:Ingles) { "There are no controls for this system: $nome. Available: $(@($script:Perfis.Values) -join '; ')." } else { "Não há controles para este sistema: $nome. Há para: $(@($script:Perfis.Values) -join '; ')." }) (Select-Texto "Cada Windows tem os seus controles e valores. Para usar os de outro mesmo assim, rode antes o Analyze com -Role $perfis." "Each Windows version has its own controls and values. To use the ones of another version anyway, run Analyze first with -Role $perfis.")
 
     $unidade = $BackupPath.Substring(0, 1)
     $disco = Get-PSDrive -Name $unidade -ErrorAction SilentlyContinue
@@ -719,7 +730,9 @@ function Get-TamanhoLog {
 # Devolve a situação do controle e as mudanças que faltam, cada uma já com o valor atual.
 function Get-Situacao {
     param($Controle, $Contexto)
-    if ($Controle.tipo -eq 'manual') { return @{ Controle = $Controle; Situacao = 'Conferir à mão'; Mudancas = @(); Lidos = @() } }
+    if ($Controle.tipo -eq 'manual') { return @{ Controle = $Controle; Situacao = 'Conferir à mão'; Mudancas = @(); Lidos = @(); Valores = @() } }
+    # Valores vai para a foto do Check: tudo o que existe, inclusive o que já está certo
+    $valores = @(); $guardar = { param($Tipo, $Chave, $Valor) [ordered]@{ controle = $Controle.id; tipo = $Tipo; chave = $Chave; nome = ''; existia = $true; tipoAnterior = ''; valor = $Valor } }
     $mudancas = @(); $lidos = @(); $aplicaveis = 0; $faltaParametro = $false
     foreach ($item in @($Controle.itens)) {
         $parametro = Get-Campo $item 'parametro'
@@ -733,6 +746,7 @@ function Get-Situacao {
                 if ((Get-Campo $item 'seExiste' $false) -and -not $lido.ChaveExiste) { continue }
                 $aplicaveis++
                 $lidos += Format-Valor $lido.Valor
+                $valores += [ordered]@{ controle = $Controle.id; tipo = 'registro'; chave = $chave; nome = $item.nome; existia = $lido.Existe; tipoAnterior = $lido.Tipo; valor = $lido.Valor }
                 if (Test-ItemRegistro $item $lido) { continue }
                 if ($parametro -and -not $informado) { $faltaParametro = $true; continue }
                 $novo = if ($parametro) { $informado } else { $item.valor }
@@ -751,6 +765,7 @@ function Get-Situacao {
             $aplicaveis++
             $bruto = $Contexto.Politica.Sistema[$item.chave]
             $lidos += Format-Valor $bruto
+            $valores += & $guardar 'sistema' $item.chave $bruto
             if (Test-ItemSistema $item $bruto) { continue }
             if ($parametro -and -not $informado) { $faltaParametro = $true; continue }
             $novo = if ($parametro) { '"' + $informado + '"' } else { "$($item.valor)" }
@@ -761,6 +776,7 @@ function Get-Situacao {
             $bruto = ''
             if ($Contexto.Politica.Direitos.ContainsKey($item.privilegio)) { $bruto = $Contexto.Politica.Direitos[$item.privilegio] }
             $lidos += Format-Valor $bruto
+            $valores += & $guardar 'direito' $item.privilegio $bruto
             $r = Resolve-Direito $item $bruto
             if (-not $r.Conforme) { $mudancas += @{ tipo = 'direito'; chave = $item.privilegio; novo = $r.Novo; anterior = $bruto } }
         }
@@ -770,6 +786,7 @@ function Get-Situacao {
             $aplicaveis++
             $agora = $Contexto.Auditoria[$guid]
             $lidos += Format-Auditoria $agora
+            $valores += & $guardar 'auditoria' $guid $agora
             $junto = $agora -bor $item.valor
             if ($junto -ne $agora) { $mudancas += @{ tipo = 'auditoria'; chave = $guid; novo = $junto; anterior = $agora } }
         }
@@ -778,6 +795,7 @@ function Get-Situacao {
             if ($null -eq $agora) { continue }
             $aplicaveis++
             $lidos += Format-PorTipo 'log' $agora
+            $valores += & $guardar 'log' $item.log $agora
             if ($agora -lt $item.valor) { $mudancas += @{ tipo = 'log'; chave = $item.log; novo = $item.valor; anterior = $agora } }
         }
         else { Exit-ComErro 'CATALOG_CONTENT' $(if ($script:Ingles) { "Unknown type in the catalog: $($Controle.tipo)." } else { "Tipo desconhecido no catálogo: $($Controle.tipo)." }) `
@@ -791,7 +809,7 @@ function Get-Situacao {
     if ($situacao -eq 'Pendente' -and (Get-Campo $Controle 'escopo') -eq 'dominio') { $situacao = 'Só por GPO'; $mudancas = @() }
     # Depende de instalar um programa: o ArmorW mostra que falta e diz como resolver
     if ($situacao -eq 'Pendente' -and (Get-Campo $Controle 'mao')) { $situacao = 'Corrigir à mão'; $mudancas = @() }
-    return @{ Controle = $Controle; Situacao = $situacao; Mudancas = $mudancas; Lidos = $lidos }
+    return @{ Controle = $Controle; Situacao = $situacao; Mudancas = $mudancas; Lidos = $lidos; Valores = $valores }
 }
 
 function Get-Contexto {
@@ -819,7 +837,7 @@ function Get-Avaliacao {
             Write-Registro 'CONTROL' 'aviso' "$(Select-Texto 'Não consegui ler' 'Could not read') $($c.id) $($c.titulo): $($causa.Motivo)" ([ordered]@{
                     control = $c.id; result = 'unreadable'; error = $causa.Codigo; reason = $causa.Motivo; fix = $causa.Solucao; where = $causa.Onde; detail = $causa.Detalhe
                 })
-            $lista += @{ Controle = $c; Situacao = 'Erro de leitura'; Mudancas = @(); Lidos = @(); Erro = "$($causa.Motivo) $($causa.Solucao)" }
+            $lista += @{ Controle = $c; Situacao = 'Erro de leitura'; Mudancas = @(); Lidos = @(); Valores = @(); Erro = "$($causa.Motivo) $($causa.Solucao)" }
         }
     }
     return $lista
@@ -942,22 +960,170 @@ function Get-PastaTrabalho {
     return $pasta
 }
 
+# Tira um a um só os arquivos que o script cria: com -BackupPath, "trabalho" pode ser uma pasta que já existia.
+function Clear-PastaTrabalho {
+    $pasta = Join-Path $BackupPath 'trabalho'
+    try {
+        foreach ($nome in 'politica-local.inf', 'auditoria.csv', 'ArmorW-relatorio.xlsx') {
+            $arquivo = Join-Path $pasta $nome
+            if (Test-Path -LiteralPath $arquivo) { Remove-Item -LiteralPath $arquivo -Force }
+        }
+        if ((Test-Path -LiteralPath $pasta) -and -not (Get-ChildItem -LiteralPath $pasta -Force)) { Remove-Item -LiteralPath $pasta -Force }
+    }
+    catch {
+        $causa = Get-CausaErro $_
+        Write-Registro 'CLEANUP' 'aviso' "$(Select-Texto 'Não consegui limpar a pasta trabalho' 'Could not clean the trabalho folder'): $($causa.Motivo)" ([ordered]@{
+                result = 'failure'; error = $causa.Codigo; reason = $causa.Motivo; where = $causa.Onde; detail = $causa.Detalhe
+                fix = (Select-Texto 'Feche o programa que está com o arquivo aberto. A próxima execução tenta de novo.' 'Close the program that has the file open. The next run tries again.')
+            })
+    }
+}
+
 function Test-DonoConfiavel {
     param([string]$Caminho)
     return (Get-Acl -LiteralPath $Caminho).Sddl -match '^O:(BA|SY|LA|DA|EA|S-1-5-21-[\d-]+-(500|512|519))G:'
 }
 
-function Get-ListaBackup {
-    if (-not (Test-Path -LiteralPath $BackupPath)) { return @() }
-    $lista = @()
-    $pastas = Get-ChildItem -LiteralPath $BackupPath -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name -Descending
-    foreach ($p in $pastas) {
-        $arquivo = Join-Path $p.FullName 'estado.json'
-        if (-not (Test-Path -LiteralPath $arquivo) -or (Test-Path -LiteralPath (Join-Path $p.FullName 'restaurado.txt'))) { continue }
-        $estado = Get-Content -LiteralPath $arquivo -Raw -Encoding UTF8 | ConvertFrom-Json
-        $lista += @{ Nome = $p.Name; Pasta = $p.FullName; Arquivo = $arquivo; Estado = $estado }
+# --- foto: o backup que o Check salva ---
+# Cada foto é uma pasta com a data e a hora: o valor de cada item de todos os controles, a política local e a
+# auditoria. O Apply não cria backup: antes de mudar, anota na foto mais nova o que vai mudar e o valor anterior
+# (apply-<data-hora>.json). O Restore desfaz essas anotações, e só elas: o que outra pessoa ou uma GPO mudou fica.
+# Até a 0.13 cada aplicação tinha a própria pasta, com estado.json, e elas continuam valendo.
+
+# Arquivo cortado volta vazio, e quem chamou decide: ele não pode sumir da lista em silêncio.
+function Read-Json {
+    param([string]$Caminho)
+    try { return Get-Content -LiteralPath $Caminho -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
+}
+
+# 20261230-091000 vira 30/12/2026 09:10
+function Format-Carimbo {
+    param([string]$Carimbo)
+    if ($Carimbo -notmatch '^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)\d\d$') { return $Carimbo }
+    return (Select-Texto "$($Matches[3])/$($Matches[2])/$($Matches[1]) $($Matches[4]):$($Matches[5])" "$($Matches[1])-$($Matches[2])-$($Matches[3]) $($Matches[4]):$($Matches[5])")
+}
+
+# Duas execuções no mesmo segundo não podem usar o mesmo nome: uma apagaria o backup da outra.
+function Get-NovoCarimbo {
+    param([string]$Pasta, [string]$Modelo)
+    while ($true) {
+        $id = Get-Date -Format 'yyyyMMdd-HHmmss'
+        if (-not (Test-Path -LiteralPath (Join-Path $Pasta ($Modelo -f $id)))) { return $id }
+        Start-Sleep -Milliseconds 200
     }
-    return $lista
+}
+
+# Da mais nova para a mais antiga, cada uma com as aplicações que ainda valem, também da mais nova para a mais antiga.
+function Get-ListaFoto {
+    if (-not (Test-Path -LiteralPath $BackupPath)) { return }
+    foreach ($p in @(Get-ChildItem -LiteralPath $BackupPath -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name -Descending)) {
+        $arquivo = Join-Path $p.FullName 'foto.json'
+        $estado = Join-Path $p.FullName 'estado.json'
+        $dados = $null; $aplicacoes = @()
+        if (Test-Path -LiteralPath $arquivo) {
+            $dados = Read-Json $arquivo
+            $aplicacoes = @(foreach ($a in @(Get-ChildItem -LiteralPath $p.FullName -File | Where-Object { $_.Name -match '^apply-\d{8}-\d{6}\.json$' } | Sort-Object Name -Descending)) {
+                    $marca = Join-Path $p.FullName "$($a.BaseName)-restaurado.txt"
+                    if (Test-Path -LiteralPath $marca) { continue }
+                    @{
+                        Nome = $a.BaseName -replace '^apply-'; Foto = $p.Name; Pasta = $p.FullName; Arquivo = $a.FullName; Estado = Read-Json $a.FullName
+                        Chaves = Join-Path $p.FullName "$($a.BaseName)-chaves.txt"; Marca = $marca; Rotulo = "$($a.BaseName)-restaurar"
+                    }
+                })
+        }
+        elseif (Test-Path -LiteralPath $estado) {
+            $marca = Join-Path $p.FullName 'restaurado.txt'
+            if (Test-Path -LiteralPath $marca) { continue }
+            $aplicacoes = @(@{
+                    Nome = $p.Name; Foto = $p.Name; Pasta = $p.FullName; Arquivo = $estado; Estado = Read-Json $estado
+                    Chaves = Join-Path $p.FullName 'chaves-criadas.txt'; Marca = $marca; Rotulo = 'restaurar'
+                })
+        }
+        else { continue }
+        @{ Nome = $p.Name; Pasta = $p.FullName; Arquivo = $arquivo; Dados = $dados; Superada = (Test-Path -LiteralPath (Join-Path $p.FullName 'superada.txt')); Aplicacoes = $aplicacoes }
+    }
+}
+
+# A foto em que o próximo Apply anota: só a mais nova serve, e só se for desta máquina, deste sistema e de um
+# administrador. Assim a ordem das pastas é sempre a ordem em que as mudanças foram feitas.
+function Get-FotoAtual {
+    param([string]$Perfil)
+    $f = Get-ListaFoto | Where-Object { -not $_.Superada } | Select-Object -First 1
+    if ($f -and $f.Dados -and $f.Dados.maquina -eq $env:COMPUTERNAME -and $f.Dados.perfil -eq $Perfil -and (Test-DonoConfiavel $f.Pasta) -and (Test-DonoConfiavel $f.Arquivo)) { return $f }
+}
+
+# A restauração recusa o que não for de um administrador: melhor descobrir agora do que na hora de voltar.
+function Protect-Backup {
+    param([string]$Caminho, [string[]]$Mais = @())
+    $null = Invoke-Nativo 'icacls.exe' (@($Caminho, '/setowner', '*S-1-5-32-544') + $Mais)
+    if (-not (Test-DonoConfiavel $Caminho)) { Exit-ComErro 'BACKUP_OWNER' $(if ($script:Ingles) { "Could not make the administrators the owner of $Caminho. Nothing was changed." } else { "Não consegui pôr $Caminho em nome dos administradores. Nada foi alterado." }) `
+            (Select-Texto 'A pasta precisa estar em um disco local NTFS. Outra opção é -BackupPath.' 'The folder must be on a local NTFS disk. Another option is -BackupPath.') }
+}
+
+# Grava e lê de volta: backup que não confere não vale.
+function Save-Backup {
+    param([string]$Arquivo, $Conteudo)
+    Set-Content -LiteralPath $Arquivo -Value ($Conteudo | ConvertTo-Json -Depth 6) -Encoding UTF8
+    $lido = Read-Json $Arquivo
+    if (-not $lido -or @($lido.itens).Count -ne @($Conteudo.itens).Count) { Exit-ComErro 'BACKUP_MISMATCH' (Select-Texto 'O backup gravado não confere com o que foi lido. Nada foi alterado.' 'The saved backup does not match what was read. Nothing was changed.') `
+            (Select-Texto 'Confira o espaço e a saúde do disco e rode de novo.' 'Check the disk space and health and run it again.') }
+}
+
+# Tira a foto, ou devolve a última se a máquina continua igual a ela.
+function Save-Foto {
+    param([object[]]$Avaliacao, [string]$Perfil, [switch]$Automatica)
+    $itens = @($Avaliacao | ForEach-Object { $_.Valores })
+    $assinar = { param($Lista) @($Lista | ForEach-Object { "$($_.controle)|$($_.tipo)|$($_.chave)|$($_.nome)|$($_.existia)|$($_.tipoAnterior)|$(@($_.valor) -join ',')" }) -join "`n" }
+    $atual = Get-FotoAtual $Perfil
+    if ($atual -and -not $atual.Aplicacoes) {
+        $guardado = Read-Json (Join-Path $atual.Pasta 'valores.json')
+        if ($guardado -and (& $assinar $guardado.itens) -ceq (& $assinar $itens)) { return @{ Nome = $atual.Nome; Pasta = $atual.Pasta; Nova = $false } }
+    }
+    $id = Get-NovoCarimbo $BackupPath '{0}'
+    $pasta = Join-Path $BackupPath $id
+    $null = New-Item -ItemType Directory -Path $pasta
+    $null = Read-PoliticaSeguranca (Join-Path $pasta 'politica-local.inf')
+    $null = Read-Auditoria (Join-Path $pasta 'auditoria.csv')
+    Save-Backup (Join-Path $pasta 'valores.json') ([ordered]@{ armor = $script:Versao; itens = $itens })
+    # Por último: pasta sem este arquivo é foto que não terminou, e ninguém a usa
+    $dados = [ordered]@{ armor = $script:Versao; id = $id; maquina = $env:COMPUTERNAME; perfil = $Perfil; automatica = [bool]$Automatica; adesao = (Get-Adesao $Avaliacao).Pct; itens = $itens.Count }
+    Save-Backup (Join-Path $pasta 'foto.json') $dados
+    Protect-Backup $pasta '/T'
+    Write-Registro 'BACKUP' 'info' (Select-Texto "Foto da máquina salva em $pasta" "Snapshot of the machine saved to $pasta") ([ordered]@{ result = 'success'; backup = $id; items = $itens.Count })
+    return @{ Nome = $id; Pasta = $pasta; Nova = $true }
+}
+
+# "Low de 30/12/2026 10:02 (134 controles)"
+function Format-Aplicacao {
+    param($Aplicacao)
+    $quando = Format-Carimbo $Aplicacao.Nome
+    if (-not $Aplicacao.Estado) { return (Select-Texto "aplicação de $quando, que não consigo ler" "run of $quando, which cannot be read") }
+    $niveis = @($Aplicacao.Estado.niveis | ForEach-Object { $script:NiveisIngles[$_] }) -join ', '
+    $quantos = @($Aplicacao.Estado.itens | ForEach-Object { $_.controle } | Select-Object -Unique).Count
+    return (Select-Texto "$niveis de $quando ($quantos controles)" "$niveis of $quando ($quantos controls)")
+}
+
+# "Check de 30/12/2026 09:10, adesão 61,0%"
+function Format-Foto {
+    param($Foto)
+    $quando = Format-Carimbo $Foto.Nome
+    if (-not $Foto.Dados) { return (Select-Texto "Backup de $quando, de uma versão anterior" "Backup of $quando, from an earlier version") }
+    $adesao = if ($null -eq $Foto.Dados.adesao) { '' } else { ", $(Select-Texto 'adesão' 'compliance') $(Format-Pct $Foto.Dados.adesao)" }
+    if ($Foto.Dados.automatica) { return "$(Select-Texto "Foto tirada pelo Apply de $quando" "Snapshot taken by Apply on $quando")$adesao" }
+    return "$(Select-Texto "Check de $quando" "Check of $quando")$adesao"
+}
+
+# Para onde o Restore volta depois da aplicação que vem aí. Quem aplica em camadas precisa saber antes.
+function Show-Volta {
+    param([string]$Perfil)
+    $foto = Get-FotoAtual $Perfil
+    Write-Tela ''
+    if (-not $foto) { Write-Tela (Select-Texto 'Você ainda não rodou o Check. Antes de mudar, tiro a foto da máquina e salvo o backup.' 'You have not run Check yet. Before any change, the snapshot of the machine is taken and the backup is saved.') -ForegroundColor Yellow; return }
+    if (-not $foto.Aplicacoes) { Write-Tela "$(Select-Texto 'Se precisar desfazer, o Restore volta para' 'If you need to undo, Restore goes back to'): $(Format-Foto $foto)." -ForegroundColor Green; return }
+    Write-Tela "$(Select-Texto 'O Restore volta para' 'Restore goes back to'): $(Format-Foto $foto)." -ForegroundColor Yellow
+    Write-Tela (Select-Texto 'E desfaz junto o que já foi aplicado depois dele:' 'And it also undoes what was already applied after it:') -ForegroundColor Yellow
+    foreach ($a in $foto.Aplicacoes) { Write-Tela "  $(Format-Aplicacao $a)" }
+    Write-Tela (Select-Texto 'Para poder desfazer só esta camada, cancele, rode o Check e aplique de novo.' 'To be able to undo only this layer, cancel, run Check and apply again.')
 }
 
 # --- relatório em Excel -----------------------------------------------------------------------
@@ -1038,12 +1204,14 @@ $script:EstilosXlsx = @'
 $script:Rotulos = if ($script:Ingles) { $script:NiveisIngles } else { @{ baixo = 'Baixo'; medio = 'Médio'; alto = 'Alto'; critico = 'Crítico' } }
 $script:EstiloDe = @{
     'Baixo' = 12; 'Médio' = 13; 'Alto' = 14; 'Crítico' = 15; 'Low' = 12; 'Medium' = 13; 'High' = 14; 'Critical' = 15
-    'Aplicado' = 12; 'Restaurado' = 17; 'Já conforme' = 12; 'Seria aplicado' = 17; 'Não aplicado' = 14; 'Falhou' = 15; 'Não se aplica' = 16; 'Conferir à mão' = 16; 'Corrigir à mão' = 13
+    'Aplicado' = 12; 'Restaurado' = 17; 'Já conforme' = 12; 'Não aplicado' = 14; 'Falhou' = 15; 'Não se aplica' = 16; 'Conferir à mão' = 16; 'Corrigir à mão' = 13
     'Uso observado' = 15; 'Confirmar antes' = 14; 'Não verificado' = 13; 'Nenhum sinal' = 12; 'Sem verificação automática' = 16; 'Sem risco conhecido' = 17
 }
 $script:Pareceres = @('Uso observado', 'Confirmar antes', 'Não verificado', 'Sem verificação automática', 'Nenhum sinal', 'Sem risco conhecido')
 $script:Contas = @{}
 $script:Colunas = @{
+    Hora = @{ Titulo = (Select-Texto 'Hora' 'Time'); Largura = 9 }
+    Acao = @{ Titulo = (Select-Texto 'Ação' 'Action'); Largura = 11 }
     Numero = @{ Titulo = (Select-Texto 'Número' 'Number'); Largura = 13 }
     Impacto = @{ Titulo = (Select-Texto 'Impacto' 'Impact'); Largura = 11 }
     Resultado = @{ Titulo = (Select-Texto 'Resultado' 'Result'); Largura = 16 }
@@ -1064,9 +1232,8 @@ $script:Colunas = @{
 }
 $script:ColunasControles = 'Numero', 'Impacto', 'Resultado', 'Controle', 'ValorAtual', 'ValorRecomendado', 'PorQue', 'RiscoConhecido', 'Onde', 'Secao', 'Justificativa'
 $script:ColunasPendentes = 'Numero', 'Impacto', 'Resultado', 'Controle', 'ValorAtual', 'ValorRecomendado', 'RiscoConhecido', 'PorQue'
-$script:ColunasMudancas = 'Numero', 'Impacto', 'Resultado', 'Controle', 'ValorAnterior', 'ValorAtual', 'RiscoConhecido', 'PorQue', 'Onde'
-$script:ColunasSimulacao = 'Numero', 'Impacto', 'Resultado', 'Controle', 'ValorAtual', 'ValorRecomendado', 'RiscoConhecido', 'Onde'
-$script:ColunasAnalise = 'Numero', 'Impacto', 'Parecer', 'Controle', 'Evidencia', 'RiscoConhecido', 'Recomendacao', 'Verificado', 'NaoVerificado'
+$script:ColunasMudancas = 'Numero', 'Hora', 'Acao', 'Impacto', 'Resultado', 'Controle', 'ValorAnterior', 'ValorAtual', 'RiscoConhecido', 'PorQue', 'Onde'
+$script:ColunasAnalise = 'Numero', 'Impacto', 'Parecer', 'Resultado', 'Controle', 'ValorAnterior', 'ValorRecomendado', 'RiscoConhecido', 'Evidencia', 'Recomendacao', 'NaoVerificado', 'Verificado', 'Hora'
 $script:Dicas = @{
     'Uso observado' = (Select-Texto 'Exclua por enquanto, resolva a dependência e aplique depois.' 'Exclude it for now, solve the dependency and apply it later.')
     'Confirmar antes' = (Select-Texto 'Pergunte a quem usa. Se depender disso, exclua.' 'Ask whoever uses it. If they depend on it, exclude it.')
@@ -1098,12 +1265,12 @@ function Format-Linha {
 }
 
 function Format-Folha {
-    param([string[]]$Linhas, [object[]]$Larguras, [string]$Cor, [string]$Vista, [string]$Depois = '', [int]$Paginas = 0)
+    param([string[]]$Linhas, [object[]]$Larguras, [string]$Cor, [string]$Vista, [string]$Depois = '')
     $n = 0
     $colunas = foreach ($l in $Larguras) { $n++; "<col min=""$n"" max=""$n"" width=""$l"" customWidth=""1""/>" }
     return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
     "<sheetPr><tabColor rgb=""FF$Cor""/><pageSetUpPr fitToPage=""1""/></sheetPr><sheetViews>$Vista</sheetViews><cols>$($colunas -join '')</cols><sheetData>$($Linhas -join '')</sheetData>$Depois" +
-    '<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="' + "$Paginas""/></worksheet>"
+    '<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>'
 }
 
 # Troca o SID pelo nome da conta, que é o que se lê.
@@ -1175,29 +1342,32 @@ function Format-LinhaTexto {
     return Format-Linha $Numero $celulas (13 * (($tamanho - $tamanho % $largura) / $largura + 1) + 6)
 }
 
-# A primeira aba, para quem só vai ler uma página. $Resumo vem de Get-Resumo. Com antes e depois, mostra a
-# evolução; sem isso, é a foto de agora.
-function Format-ResumoAdesao {
-    param([object[]]$Itens, [object[]]$Resumo, [object[]]$Falta, [string[]]$Sobre, [string]$Frase)
+# A primeira aba, para quem só vai ler uma página: o que foi feito no dia, hora a hora, e como a máquina está agora.
+function Format-ResumoDia {
+    param([object[]]$Itens, [object[]]$Execucoes, [object[]]$Resumo, [bool]$Evoluiu, [object[]]$Falta, [object[]]$Analise, [string[]]$Sobre, [string]$Frase, [string]$Data)
     $script:Unioes = @()
-    $fim = $Itens.Count + 1
+    $resto = { param([int]$N, [int]$Estilo, [string[]]$Letras) foreach ($c in $Letras) { Format-Celula "$c$N" $Estilo } }
+    $conta = { param($Lista, [string[]]$Valores) @($Lista | Where-Object { $Valores -contains $_.Resultado }).Count }
+    $fracao = { param($Adesao) if ($null -eq $Adesao.Pct) { 0 } else { $Adesao.Pct / 100 } }
     $porNivel = @{}
     foreach ($r in $Resumo) { $porNivel[$r.Impacto] = $r }
-    $temAntes = [bool]$porNivel['todos'].Antes
-    $fracao = { param($Adesao) if ($null -eq $Adesao.Pct) { 0 } else { $Adesao.Pct / 100 } }
-    $xml = @(Format-Titulo (Select-Texto 'Resumo do hardening' 'Hardening summary') "$env:COMPUTERNAME  |  $($Itens[0].Baseline)  |  $(Get-Date -Format $(Select-Texto 'dd/MM/yyyy HH:mm' 'yyyy-MM-dd HH:mm'))")
+    $xml = @(Format-Titulo (Select-Texto 'Relatório do hardening' 'Hardening report') "$env:COMPUTERNAME  |  $($Itens[0].Baseline)  |  $Data, $(Select-Texto 'até as' 'as of') $($Execucoes[-1].Hora)")
     $script:Unioes += 'B4:H4'
     $xml += Format-Linha 4 @(Format-Celula 'B4' 27 $Frase) $(if ($Frase.Length -gt 85) { 46 } else { 30 })
 
-    $conta = { param($Lista, [string[]]$Valores) @($Lista | Where-Object { $Valores -contains $_.Resultado }).Count }
-    # Com antes e depois a adesão ocupa as colunas G e H; sem isso, G e H viram uma só
-    $col = if ($temAntes) { 'H' } else { 'G' }
-    $tabela = @(Format-Linha 9 @(
-            Format-Celula 'B9' 4 (Select-Texto 'Impacto' 'Impact'); Format-Celula 'C9' 26 (Select-Texto 'Controles' 'Controls'); Format-Celula 'D9' 26 (Select-Texto 'Conformes' 'Compliant'); Format-Celula 'E9' 26 (Select-Texto 'Falta atender' 'Still missing')
-            Format-Celula 'F9' 26 (Select-Texto 'Fora da conta' 'Not counted')
-            if ($temAntes) { Format-Celula 'G9' 26 (Select-Texto 'Como estava' 'Before'); Format-Celula 'H9' 26 (Select-Texto 'Como ficou' 'After') } else { Format-Celula 'G9' 26 (Select-Texto 'Adesão' 'Compliance'); Format-Celula 'H9' 26 }) 24)
-    $n = 9
+    # As contas por nível ficam abaixo da lista de execuções, que cresce ao longo do dia
+    $topo = $Execucoes.Count + 13
+    $total = $topo + 5
+    # Com evolução a adesão ocupa as colunas G e H; sem ela, G e H viram uma só
+    $col = if ($Evoluiu) { 'H' } else { 'G' }
+    $tabela = @(Format-Linha $topo @(
+            Format-Celula "B$topo" 4 (Select-Texto 'Impacto' 'Impact'); Format-Celula "C$topo" 26 (Select-Texto 'Controles' 'Controls'); Format-Celula "D$topo" 26 (Select-Texto 'Conformes' 'Compliant'); Format-Celula "E$topo" 26 (Select-Texto 'Falta atender' 'Still missing')
+            Format-Celula "F$topo" 26 (Select-Texto 'Fora da conta' 'Not counted')
+            if ($Evoluiu) { Format-Celula "G$topo" 26 (Select-Texto 'Como estava' 'Before'); Format-Celula "H$topo" 26 (Select-Texto 'Como está' 'Now') } else { Format-Celula "G$topo" 26 (Select-Texto 'Adesão' 'Compliance'); Format-Celula "H$topo" 26 }) 24)
+    $n = $topo
     $soma = @{ C = 0; D = 0; F = 0 }
+    $aba = Select-Texto 'Controles' 'Controls'
+    $fim = $Itens.Count + 1
     foreach ($nivel in $script:Niveis) {
         $n++
         $meus = @($Itens | Where-Object { $_.Impacto -eq $nivel })
@@ -1206,7 +1376,6 @@ function Format-ResumoAdesao {
         $soma.C += $meus.Count; $soma.D += $ok; $soma.F += $fora
         $valem = $meus.Count - $fora
         # SUMPRODUCT em vez de COUNTIFS: o OpenOffice não tem COUNTIFS
-        $aba = Select-Texto 'Controles' 'Controls'
         $formula = { param($Um, $Outro) "SUMPRODUCT(($aba!`$B`$2:`$B`$$fim=`$B$n)*(($aba!`$C`$2:`$C`$$fim=""$(Get-Nome $Um)"")+($aba!`$C`$2:`$C`$$fim=""$(Get-Nome $Outro)"")))" }
         $rotulo = $script:Rotulos[$nivel]
         $celulas = @(
@@ -1215,66 +1384,107 @@ function Format-ResumoAdesao {
             Format-Celula "D$n" 7 $ok (& $formula 'Aplicado' 'Já conforme')
             Format-Celula "E$n" 7 ($valem - $ok) "C$n-D$n-F$n"
             Format-Celula "F$n" 7 $fora (& $formula 'Não se aplica' 'Conferir à mão')
-            if ($temAntes) { Format-Celula "G$n" 8 (& $fracao $porNivel[$nivel].Antes) }
+            if ($Evoluiu) { Format-Celula "G$n" 8 (& $fracao $porNivel[$nivel].Antes) }
             Format-Celula "$col$n" 8 $(if ($valem) { $ok / $valem } else { 0 }) "IF(C$n=F$n,0,D$n/(C$n-F$n))"
-            if (-not $temAntes) { Format-Celula "H$n" 8 }
+            if (-not $Evoluiu) { Format-Celula "H$n" 8 }
         )
         $tabela += Format-Linha $n $celulas 20
     }
     $valem = $soma.C - $soma.F
     $geral = if ($valem) { $soma.D / $valem } else { 0 }
-    $tabela += Format-Linha 14 @(
-        Format-Celula 'B14' 23 'Total'; Format-Celula 'C14' 21 $soma.C 'SUM(C10:C13)'; Format-Celula 'D14' 21 $soma.D 'SUM(D10:D13)'; Format-Celula 'E14' 21 ($valem - $soma.D) 'SUM(E10:E13)'
-        Format-Celula 'F14' 21 $soma.F 'SUM(F10:F13)'
-        if ($temAntes) { Format-Celula 'G14' 22 (& $fracao $porNivel['todos'].Antes) }
-        Format-Celula "${col}14" 22 $geral 'IF(C14=F14,0,D14/(C14-F14))'
-        if (-not $temAntes) { Format-Celula 'H14' 22 }) 22
-    if (-not $temAntes) { $script:Unioes += 'G9:H9', 'G10:H10', 'G11:H11', 'G12:H12', 'G13:H13', 'G14:H14' }
+    $n = $total
+    $somar = { param([string]$C) "SUM($C$($topo + 1):$C$($topo + 4))" }
+    $tabela += Format-Linha $n @(
+        Format-Celula "B$n" 23 'Total'; Format-Celula "C$n" 21 $soma.C (& $somar 'C'); Format-Celula "D$n" 21 $soma.D (& $somar 'D'); Format-Celula "E$n" 21 ($valem - $soma.D) (& $somar 'E')
+        Format-Celula "F$n" 21 $soma.F (& $somar 'F')
+        if ($Evoluiu) { Format-Celula "G$n" 22 (& $fracao $porNivel['todos'].Antes) }
+        Format-Celula "$col$n" 22 $geral "IF(C$n=F$n,0,D$n/(C$n-F$n))"
+        if (-not $Evoluiu) { Format-Celula "H$n" 22 }) 22
+    if (-not $Evoluiu) { foreach ($i in $topo..$total) { $script:Unioes += "G${i}:H$i" } }
 
     $script:Unioes += 'D6:E6', 'F6:G6'
-    if ($temAntes) {
+    if ($Evoluiu) {
         $estava = & $fracao $porNivel['todos'].Antes
-        $xml += Format-Linha 5 @(Format-Celula 'B5' 10 (Select-Texto 'COMO ESTAVA' 'BEFORE'); Format-Celula 'D5' 10 (Select-Texto 'COMO FICOU' 'AFTER'); Format-Celula 'F5' 10 (Select-Texto 'EVOLUÇÃO, EM PONTOS' 'CHANGE, IN POINTS')) 16
-        $xml += Format-Linha 6 @(Format-Celula 'B6' 9 $estava 'G14'; Format-Celula 'D6' 9 $geral 'H14'; Format-Celula 'F6' 28 ($geral - $estava) 'H14-G14') 38
+        $xml += Format-Linha 5 @(Format-Celula 'B5' 10 (Select-Texto 'NO COMEÇO DO DIA' 'START OF THE DAY'); Format-Celula 'D5' 10 (Select-Texto 'AGORA' 'NOW'); Format-Celula 'F5' 10 (Select-Texto 'EVOLUÇÃO, EM PONTOS' 'CHANGE, IN POINTS')) 16
+        $xml += Format-Linha 6 @(Format-Celula 'B6' 9 $estava "G$total"; Format-Celula 'D6' 9 $geral "H$total"; Format-Celula 'F6' 28 ($geral - $estava) "H$total-G$total") 38
     }
     else {
         $xml += Format-Linha 5 @(Format-Celula 'B5' 10 (Select-Texto 'ADESÃO À BASELINE' 'BASELINE COMPLIANCE'); Format-Celula 'D5' 10 (Select-Texto 'CONFORMES' 'COMPLIANT'); Format-Celula 'F5' 10 (Select-Texto 'FALTA ATENDER' 'STILL MISSING')) 16
-        $xml += Format-Linha 6 @(Format-Celula 'B6' 9 $geral 'G14'; Format-Celula 'D6' 24 $soma.D 'D14'; Format-Celula 'F6' 24 ($valem - $soma.D) 'E14') 38
+        $xml += Format-Linha 6 @(Format-Celula 'B6' 9 $geral "G$total"; Format-Celula 'D6' 24 $soma.D "D$total"; Format-Celula 'F6' 24 ($valem - $soma.D) "E$total") 38
     }
-    $xml += Format-Linha 8 @(Format-Celula 'B8' 11 (Select-Texto 'Por nível de impacto' 'By impact level')) 24
+
+    $xml += Format-Linha 8 @(Format-Celula 'B8' 11 (Select-Texto 'O que foi feito no dia' 'What was done during the day')) 24
+    $script:Unioes += 'C9:E9', 'F9:G9'
+    $xml += Format-Linha 9 @(Format-Celula 'B9' 4 (Select-Texto 'Hora e ação' 'Time and action'); Format-Celula 'C9' 4 (Select-Texto 'O que aconteceu' 'What happened'); & $resto 9 4 'D', 'E'; Format-Celula 'F9' 26 (Select-Texto 'Adesão' 'Compliance'); & $resto 9 26 'G'; Format-Celula 'H9' 26 (Select-Texto 'Restore volta para' 'Restore goes back to')) 24
+    $n = 9
+    foreach ($e in $Execucoes) {
+        $n++
+        $script:Unioes += "C${n}:E$n", "F${n}:G$n"
+        $alto = 1
+        foreach ($par in @("$($e.Hora)  $($e.Acao)", 26), @("$($e.PorQue)", 40)) { $t = $par[0].Length * 1.15; $quantas = ($t - $t % $par[1]) / $par[1] + 1; if ($quantas -gt $alto) { $alto = $quantas } }
+        $xml += Format-Linha $n @(Format-Celula "B$n" 6 "$($e.Hora)  $($e.Acao)"; Format-Celula "C$n" 25 $e.PorQue; & $resto $n 25 'D', 'E'; Format-Celula "F$n" 7 $e.Resultado; & $resto $n 7 'G'; Format-Celula "H$n" 7 $e.Backup) (13 * $alto + 8)
+    }
+    $n++
+    $script:Unioes += "B${n}:H$n"
+    $xml += Format-Linha $n @(Format-Celula "B$n" 20 (Select-Texto 'O Check mede a adesão e salva o backup. O Restore volta ao Check anterior ao Apply e desfaz tudo o que foi aplicado depois dele. Para poder desfazer só um nível, rode um Check antes de aplicar cada um.' 'Check measures compliance and saves the backup. Restore goes back to the Check before Apply and undoes everything applied after it. To be able to undo a single level, run Check before applying each one.')) 30
+
+    $n = $topo - 1
+    $xml += Format-Linha $n @(Format-Celula "B$n" 11 (Select-Texto 'Como a máquina está, por nível de impacto' 'How the machine is, by impact level')) 24
     $xml += $tabela
-    $script:Unioes += 'B15:H15'
-    $xml += Format-Linha 15 @(Format-Celula 'B15' 20 (Select-Texto 'Impacto é o risco de quebrar algo ao aplicar. "Falta atender" inclui o que depende de um texto seu ou de GPO. "Fora da conta" é o que não existe nesta máquina ou precisa de conferência à mão.' 'Impact is the risk of breaking something when applied. "Still missing" includes what depends on a text of yours or on a GPO. "Not counted" is what does not exist on this machine or needs a manual check.')) 30
-
+    $n = $total + 1
+    $script:Unioes += "B${n}:H$n"
+    $xml += Format-Linha $n @(Format-Celula "B$n" 20 (Select-Texto 'Impacto é o risco de quebrar algo ao aplicar. "Falta atender" inclui o que depende de um texto seu ou de GPO. "Fora da conta" é o que não existe nesta máquina ou precisa de conferência à mão.' 'Impact is the risk of breaking something when applied. "Still missing" includes what depends on a text of yours or on a GPO. "Not counted" is what does not exist on this machine or needs a manual check.')) 30
     if ($porNivel.ContainsKey('proprios')) {
+        $n++
         $p = $porNivel['proprios']
-        $texto = if ($temAntes) { Get-Evolucao $p.Antes $p.Agora } else { $p.Agora.Texto }
-        $xml += Format-LinhaTexto 16 (Select-Texto 'Controles próprios' 'Own controls') 6 $(if ($script:Ingles) { "$texto. They have their own count and sheet, and are not part of the figures above." } else { "$texto. Têm conta e aba separadas, e não entram nos números acima." }) 25
+        $texto = if ($Evoluiu) { Get-Evolucao $p.Antes $p.Agora } else { $p.Agora.Texto }
+        $xml += Format-LinhaTexto $n (Select-Texto 'Controles próprios' 'Own controls') 6 $(if ($script:Ingles) { "$texto. They have their own count and sheet, and are not part of the figures above." } else { "$texto. Têm conta e aba separadas, e não entram nos números acima." }) 25
     }
 
-    $xml += Format-Linha 17 @(Format-Celula 'B17' 11 (Select-Texto 'O que ainda dá para aplicar' 'What can still be applied')) 24
-    $n = 18
+    if ($Analise) {
+        $n += 2
+        $xml += Format-Linha $n @(Format-Celula "B$n" 11 (Select-Texto 'O que pode quebrar, pelo Analyze' 'What may break, from Analyze')) 24
+        $n++
+        $script:Unioes += "D${n}:H$n"
+        $xml += Format-Linha $n @(Format-Celula "B$n" 4 (Select-Texto 'Parecer' 'Assessment'); Format-Celula "C$n" 26 (Select-Texto 'Controles' 'Controls'); Format-Celula "D$n" 4 (Select-Texto 'O que fazer' 'What to do'); & $resto $n 4 'E', 'F', 'G', 'H') 24
+        foreach ($p in $script:Pareceres) {
+            $n++
+            $script:Unioes += "D${n}:H$n"
+            $xml += Format-Linha $n @(Format-Celula "B$n" $script:EstiloDe[$p] (Get-Nome $p); Format-Celula "C$n" 7 @($Analise | Where-Object { $_.Parecer -eq $p }).Count "COUNTIF('$(Select-Texto 'Análise' 'Analysis')'!`$C`$2:`$C`$$($Analise.Count + 1),B$n)"; Format-Celula "D$n" 25 $script:Dicas[$p]; & $resto $n 25 'E', 'F', 'G', 'H') 30
+        }
+        # O que já foi aplicado não precisa mais de sugestão
+        foreach ($s in @{ Parecer = 'Uso observado'; Texto = (Select-Texto 'Deve quebrar, exclua' 'Likely to break, exclude'); Antes = '-Exclude ' }, @{ Parecer = 'Confirmar antes'; Texto = (Select-Texto 'Você decide se exclui' 'Your call to exclude'); Antes = '' }) {
+            $ids = @($Analise | Where-Object { $_.Parecer -eq $s.Parecer -and $_.Resultado -ne 'Aplicado' } | ForEach-Object { $_.Numero })
+            if ($ids) { $n++; $xml += Format-LinhaTexto $n $s.Texto 6 "$($s.Antes)$($ids -join ',')" 18 }
+        }
+        $n++
+        $script:Unioes += "B${n}:H$n"
+        $xml += Format-Linha $n @(Format-Celula "B$n" 20 (Select-Texto 'Nenhum sinal não é garantia: o que só roda no fim do mês pode não aparecer aqui. Faça o piloto antes de expandir.' 'No sign of use is no guarantee: what only runs at month end may not show up here. Run a pilot before rolling out.')) 30
+    }
+
+    $n += 2
+    $xml += Format-Linha $n @(Format-Celula "B$n" 11 (Select-Texto 'O que ainda dá para aplicar' 'What can still be applied')) 24
+    $n++
     if ($Falta) {
-        $script:Unioes += 'D18:H18'
-        $xml += Format-Linha 18 @(Format-Celula 'B18' 4 (Select-Texto 'Impacto' 'Impact'); Format-Celula 'C18' 26 (Select-Texto 'Pendentes' 'Pending'); Format-Celula 'D18' 4 (Select-Texto 'Comando: aplica só os pendentes do nível' 'Command: applies only what is pending in the level'); foreach ($c in 'E', 'F', 'G', 'H') { Format-Celula "${c}18" 4 }) 24
+        $script:Unioes += "D${n}:H$n"
+        $xml += Format-Linha $n @(Format-Celula "B$n" 4 (Select-Texto 'Impacto' 'Impact'); Format-Celula "C$n" 26 (Select-Texto 'Pendentes' 'Pending'); Format-Celula "D$n" 4 (Select-Texto 'Comando: aplica só os pendentes do nível' 'Command: applies only what is pending in the level'); & $resto $n 4 'E', 'F', 'G', 'H') 24
         foreach ($f in $Falta) {
             $n++
             $script:Unioes += "D${n}:H$n"
             $rotulo = $script:Rotulos[$f.Nivel]
-            $xml += Format-Linha $n @(Format-Celula "B$n" $script:EstiloDe[$rotulo] $rotulo; Format-Celula "C$n" 7 $f.Quantos; Format-Celula "D$n" 18 $f.Comando; foreach ($c in 'E', 'F', 'G', 'H') { Format-Celula "$c$n" 18 }) 42
+            $xml += Format-Linha $n @(Format-Celula "B$n" $script:EstiloDe[$rotulo] $rotulo; Format-Celula "C$n" 7 $f.Quantos; Format-Celula "D$n" 18 $f.Comando; & $resto $n 18 'E', 'F', 'G', 'H') 42
         }
     }
-    else { $xml += Format-Linha 18 @(Format-Celula 'B18' 19 (Select-Texto 'Nada pendente.' 'Nothing pending.')) 18 }
+    else { $xml += Format-Linha $n @(Format-Celula "B$n" 19 (Select-Texto 'Nada pendente.' 'Nothing pending.')) 18 }
     $n += 2
-    $xml += Format-Linha $n @(Format-Celula "B$n" 11 (Select-Texto 'Sobre esta execução' 'About this run')) 24
+    $xml += Format-Linha $n @(Format-Celula "B$n" 11 (Select-Texto 'Sobre este relatório' 'About this report')) 24
     foreach ($s in $Sobre) { $n++; $p = $s -split '\|', 2; $xml += Format-LinhaTexto $n $p[0] 6 $p[1] 25 }
     $n += 2
     $xml += Format-Linha $n @(Format-Celula "B$n" 11 (Select-Texto 'Como ler o resultado' 'How to read the result')) 24
     $legenda = [ordered]@{
         'Já conforme' = (Select-Texto 'A máquina já atendia ao controle.' 'The machine already met the control.')
-        'Aplicado' = (Select-Texto 'Ajustado nesta execução e conferido depois.' 'Adjusted in this run and checked afterwards.')
+        'Aplicado' = (Select-Texto 'Ajustado hoje pelo ArmorW, e continua valendo na última leitura.' 'Adjusted today by ArmorW, and still in effect at the last reading.')
         'Restaurado' = (Select-Texto 'Voltou ao valor que estava no backup.' 'Back to the value saved in the backup.')
-        'Seria aplicado' = (Select-Texto 'Simulação: mudaria se você aplicasse.' 'Simulation: it would change if you applied.')
         'Não aplicado' = (Select-Texto 'Ainda não atende. A aba Pendentes diz o motivo.' 'Not met yet. The Pending sheet gives the reason.')
         'Falhou' = (Select-Texto 'Tentei e não ficou. O motivo está na coluna Por quê e no execution.log.' 'Tried, but it did not stay. The reason is in the Reason column and in execution.log.')
         'Não se aplica' = (Select-Texto 'O recurso não existe nesta máquina.' 'The feature does not exist on this machine.')
@@ -1285,42 +1495,9 @@ function Format-ResumoAdesao {
         if (-not (& $conta $Itens $nome)) { continue }
         $n++; $xml += Format-LinhaTexto $n (Get-Nome $nome) $script:EstiloDe[$nome] $legenda[$nome] 25
     }
-    $barra = "<conditionalFormatting sqref=""${col}10:${col}14""><cfRule type=""dataBar"" priority=""1""><dataBar><cfvo type=""num"" val=""0""/><cfvo type=""num"" val=""1""/><color rgb=""FF8CC6E0""/></dataBar></cfRule></conditionalFormatting>"
-    return Format-FolhaResumo $xml $barra
-}
-
-function Format-ResumoAnalise {
-    param([object[]]$Itens, [string[]]$Sobre)
-    $script:Unioes = @()
-    $fim = $Itens.Count + 1
-    $xml = @(Format-Titulo (Select-Texto 'O que pode quebrar nesta máquina' 'What may break on this machine') "$env:COMPUTERNAME  |  $(if ($Itens) { "$($Itens[0].Baseline)  |  " })$(Get-Date -Format $(Select-Texto 'dd/MM/yyyy HH:mm' 'yyyy-MM-dd HH:mm'))")
-    $quantos = @{}
-    foreach ($p in $script:Pareceres) { $quantos[$p] = @($Itens | Where-Object { $_.Parecer -eq $p }).Count }
-    $xml += Format-Linha 5 @(Format-Celula 'B5' 10 (Select-Texto 'USO OBSERVADO' 'USAGE FOUND'); Format-Celula 'D5' 10 (Select-Texto 'CONFIRMAR ANTES' 'CONFIRM FIRST'); Format-Celula 'F5' 10 (Select-Texto 'NÃO VERIFICADO' 'NOT CHECKED')) 16
-    $xml += Format-Linha 6 @(Format-Celula 'B6' 24 $quantos['Uso observado'] 'C10'; Format-Celula 'D6' 24 $quantos['Confirmar antes'] 'C11'; Format-Celula 'F6' 24 $quantos['Não verificado'] 'C12') 38
-    $script:Unioes += 'D6:E6', 'F6:G6'
-    $xml += Format-Linha 8 @(Format-Celula 'B8' 11 (Select-Texto 'Parecer dos controles pendentes' 'Assessment of the pending controls')) 24
-    $script:Unioes += 'D9:H9'
-    $xml += Format-Linha 9 @(Format-Celula 'B9' 4 (Select-Texto 'Parecer' 'Assessment'); Format-Celula 'C9' 26 (Select-Texto 'Controles' 'Controls'); Format-Celula 'D9' 4 (Select-Texto 'O que fazer' 'What to do'); foreach ($c in 'E', 'F', 'G', 'H') { Format-Celula "${c}9" 4 }) 24
-    $n = 9
-    foreach ($p in $script:Pareceres) {
-        $n++
-        $script:Unioes += "D${n}:H$n"
-        $xml += Format-Linha $n @(Format-Celula "B$n" $script:EstiloDe[$p] (Get-Nome $p); Format-Celula "C$n" 7 $quantos[$p] "COUNTIF('$(Select-Texto 'Análise' 'Analysis')'!`$C`$2:`$C`$$fim,B$n)"; Format-Celula "D$n" 25 $script:Dicas[$p]; foreach ($c in 'E', 'F', 'G', 'H') { Format-Celula "$c$n" 25 }) 30
-    }
-    $xml += Format-Linha 17 @(Format-Celula 'B17' 11 (Select-Texto 'Sugestão e dados da execução' 'Suggestion and run data')) 24
-    $n = 17
-    foreach ($s in $Sobre) { $n++; $p = $s -split '\|', 2; $xml += Format-LinhaTexto $n $p[0] 6 $p[1] $(if ($p[0] -like '*xclu*') { 18 } else { 25 }) }
-    $n += 2
-    $script:Unioes += "B${n}:H$n"
-    $xml += Format-Linha $n @(Format-Celula "B$n" 20 (Select-Texto 'Nenhum sinal não é garantia: o que só roda no fim do mês pode não aparecer aqui. Faça o piloto antes de expandir.' 'No sign of use is no guarantee: what only runs at month end may not show up here. Run a pilot before rolling out.')) 30
-    return Format-FolhaResumo $xml ''
-}
-
-function Format-FolhaResumo {
-    param([string[]]$Linhas, [string]$Extra)
     $unioes = @($script:Unioes | ForEach-Object { "<mergeCell ref=""$_""/>" })
-    return Format-Folha $Linhas @(2.5, 27, 14, 14, 14, 14, 18, 18, 2.5) '003B5C' '<sheetView showGridLines="0" tabSelected="1" workbookViewId="0"/>' "<mergeCells count=""$($unioes.Count)"">$($unioes -join '')</mergeCells>$Extra" 1
+    $barra = "<conditionalFormatting sqref=""${col}$($topo + 1):${col}$total""><cfRule type=""dataBar"" priority=""1""><dataBar><cfvo type=""num"" val=""0""/><cfvo type=""num"" val=""1""/><color rgb=""FF8CC6E0""/></dataBar></cfRule></conditionalFormatting>"
+    return Format-Folha $xml @(2.5, 27, 14, 14, 14, 14, 18, 18, 2.5) '003B5C' '<sheetView showGridLines="0" tabSelected="1" workbookViewId="0"/>' "<mergeCells count=""$($unioes.Count)"">$($unioes -join '')</mergeCells>$barra"
 }
 
 function Get-Tar {
@@ -1393,6 +1570,7 @@ function Save-Planilha {
 
 # Só para o CSV: por dentro as linhas têm nomes em português; em inglês, trocam as colunas e os valores fixos.
 $script:ColunasIngles = @{
+    Aba = 'Sheet'; Hora = 'Time'; Acao = 'Action'
     Data = 'Date'; Maquina = 'Machine'; Baseline = 'Baseline'; Numero = 'Number'; Secao = 'Section'; Controle = 'Control'; Impacto = 'Impact'; Resultado = 'Result'
     Onde = 'Where'; ValorAnterior = 'ValueBefore'; ValorAtual = 'ValueNow'; ValorRecomendado = 'RecommendedValue'; PorQue = 'Reason'; Justificativa = 'Rationale'
     RiscoConhecido = 'KnownRisk'; Backup = 'Backup'; Parecer = 'Assessment'; Evidencia = 'Evidence'; NaoVerificado = 'NotChecked'; Verificado = 'Checked'; Recomendacao = 'Recommendation'
@@ -1402,25 +1580,45 @@ function ConvertTo-LinhaCsv {
     if (-not $script:Ingles) { return $Linhas }
     foreach ($l in $Linhas) {
         $nova = [ordered]@{}
-        foreach ($p in $l.PSObject.Properties) { $nova[$script:ColunasIngles[$p.Name]] = if ($p.Name -in 'Numero', 'Impacto', 'Resultado', 'Parecer') { Get-Nome $p.Value } else { $p.Value } }
+        foreach ($p in $l.PSObject.Properties) { $nova[$script:ColunasIngles[$p.Name]] = if ($p.Name -in 'Aba', 'Numero', 'Impacto', 'Resultado', 'Parecer') { Get-Nome $p.Value } else { $p.Value } }
         New-Object PSObject -Property $nova
     }
 }
 
-# Um arquivo por execução: o Excel. Se ele não puder ser montado, as mesmas linhas saem em CSV.
+# Monta o Excel ao lado e só então troca o do dia: se ele estiver aberto, o antigo continua inteiro. Se o Excel não
+# puder ser montado, as mesmas linhas saem em CSV. Devolve o arquivo gravado, ou vazio se nenhum foi.
 function Save-Relatorio {
     param([object[]]$Linhas, [string]$Destino, [scriptblock]$Montar)
-    try { Save-Planilha @(& $Montar) $Destino }
+    $novo = Join-Path (Get-PastaTrabalho) 'ArmorW-relatorio.xlsx'
+    $csv = $Destino -replace '\.xlsx$', '.csv'
+    $montou = $true
+    try { Save-Planilha @(& $Montar) $novo }
     catch {
-        if (Test-Path -LiteralPath $Destino) { Remove-Item -LiteralPath $Destino -Force }
+        $montou = $false
+        Remove-Item -LiteralPath (Join-Path (Get-PastaTrabalho) 'xlsx') -Recurse -Force -ErrorAction SilentlyContinue
         $causa = Get-CausaErro $_
-        $Destino = $Destino -replace '\.xlsx$', '.csv'
-        ConvertTo-LinhaCsv $Linhas | Export-Csv -LiteralPath $Destino -Delimiter ';' -NoTypeInformation -Encoding UTF8
         $texto = "$(Select-Texto 'Não consegui montar o Excel; o relatório saiu em CSV' 'Could not build the Excel file; the report was saved as CSV'): $($causa.Motivo)"
         Write-Registro 'REPORT' 'aviso' $texto ([ordered]@{ result = 'failure'; error = $causa.Codigo; reason = $causa.Motivo; fix = $causa.Solucao; where = $causa.Onde; detail = $causa.Detalhe })
         Write-Tela "$texto $($causa.Detalhe)" -ForegroundColor Yellow
     }
-    $script:Saida.relatorio = $Destino
+    try {
+        if (-not $montou) { ConvertTo-LinhaCsv $Linhas | Export-Csv -LiteralPath $csv -Delimiter ';' -NoTypeInformation -Encoding UTF8; return $csv }
+        Move-Item -LiteralPath $novo -Destination $Destino -Force
+    }
+    catch {
+        $causa = Get-CausaErro $_
+        $arquivo = if ($montou) { $Destino } else { $csv }
+        $motivo = if ($causa.Codigo -eq 'FILE_IN_USE') { Select-Texto "$arquivo está aberto em outro programa e não foi atualizado." "$arquivo is open in another program and was not updated." }
+        else { Select-Texto "$arquivo não foi atualizado: $($causa.Motivo)" "$arquivo was not updated: $($causa.Motivo)" }
+        $solucao = Select-Texto 'Nada se perdeu: esta execução está guardada. Feche o Excel e rode o Check, que ela entra no relatório.' 'Nothing was lost: this run is saved. Close Excel and run Check, and it will be added to the report.'
+        Write-Registro 'REPORT' 'aviso' $motivo ([ordered]@{ result = 'failure'; error = $causa.Codigo; reason = $causa.Motivo; fix = $solucao; where = $causa.Onde; detail = $causa.Detalhe })
+        if ($Silent) { $script:Mensagens += "$($causa.Codigo): $motivo $solucao" } else { Write-Tela "$motivo $solucao" -ForegroundColor Yellow }
+        if (Test-Path -LiteralPath $novo) { Remove-Item -LiteralPath $novo -Force }
+        return ''
+    }
+    # O CSV de uma tentativa anterior do mesmo dia ficou para trás
+    Remove-Item -LiteralPath $csv -Force -ErrorAction SilentlyContinue
+    return $Destino
 }
 
 # --- modelo de GPO ------------------------------------------------------------------------------
@@ -1513,7 +1711,8 @@ function Format-ItemGpo {
 # Guia para montar a GPO, não um arquivo que o Import-GPO aceite. Entram todos os controles da seleção, também
 # os que esta máquina já atende: a GPO vai valer para outras, que podem não atender.
 function Export-ModeloGpo {
-    param([object[]]$Avaliacao, $Catalogo, [string]$Destino)
+    param([object[]]$Avaliacao, $Catalogo)
+    $destino = Join-Path $BackupPath "$(Get-Date $script:Comeco -Format 'yyyyMMdd-HHmmss')-GPO.xml"
     $usar = @($Avaliacao | Where-Object { $_.Situacao -ne 'Conferir à mão' })
     $sobre = @(
         (Select-Texto 'Guia de referência para criar uma GPO com os controles escolhidos no ArmorW: hardening customizado, com base no CIS.' 'Reference guide to create a GPO with the controls chosen in ArmorW: customized hardening, based on CIS.')
@@ -1539,10 +1738,10 @@ function Export-ModeloGpo {
         '  </Control>'
     }
     $xml += '</GpoGuide>'
-    Set-Content -LiteralPath $Destino -Value $xml -Encoding UTF8
-    $script:Saida.gpo = $Destino
-    Write-Registro 'GPO' 'info' $(if ($script:Ingles) { "GPO guide saved with $($usar.Count) control(s): $Destino" } else { "Modelo de GPO gravado com $($usar.Count) controle(s): $Destino" }) ([ordered]@{ result = 'success'; controls = $usar.Count; file = $Destino })
-    Write-Tela $(if ($script:Ingles) { "GPO guide ($($usar.Count) controls): $Destino" } else { "Modelo de GPO ($($usar.Count) controles): $Destino" }) -ForegroundColor Cyan
+    Set-Content -LiteralPath $destino -Value $xml -Encoding UTF8
+    $script:Saida.gpo = $destino
+    Write-Registro 'GPO' 'info' $(if ($script:Ingles) { "GPO guide saved with $($usar.Count) control(s): $destino" } else { "Modelo de GPO gravado com $($usar.Count) controle(s): $destino" }) ([ordered]@{ result = 'success'; controls = $usar.Count; file = $destino })
+    Write-Tela $(if ($script:Ingles) { "GPO guide ($($usar.Count) controls): $destino" } else { "Modelo de GPO ($($usar.Count) controles): $destino" }) -ForegroundColor Cyan
     Write-Tela (Select-Texto '  É um guia para criar a GPO à mão ou com ajuda de uma IA. O Import-GPO não lê este arquivo.' '  It is a guide to create the GPO by hand or with the help of an AI. Import-GPO does not read this file.')
 }
 
@@ -1961,30 +2160,6 @@ function Get-Analise {
     }
 }
 
-function Export-Analise {
-    param([object[]]$Fichas, $Catalogo, [string]$Destino)
-    $data = Get-Date -Format 's'
-    $linhas = @($Fichas | ForEach-Object {
-        New-Object PSObject -Property ([ordered]@{
-                Data = $data; Maquina = $env:COMPUTERNAME; Baseline = $Catalogo.nome; Numero = $_.Controle.id; Controle = $_.Controle.titulo
-                Impacto = $_.Controle.nivel; Parecer = $_.Parecer; Evidencia = (@($_.Fortes) + @($_.Indicios)) -join ' | '; NaoVerificado = @($_.Falhas) -join ' | '
-                Verificado = @($_.Limpos) -join ' | '; RiscoConhecido = $_.Controle.motivo; Recomendacao = $script:Dicas[$_.Parecer]
-            })
-    })
-    $nenhum = Select-Texto 'nenhum' 'none'
-    $sobre = @(
-        "$(Select-Texto 'Deve quebrar, exclua' 'Likely to break, exclude')|$(if ($script:Saida.excluir) { "-Exclude $($script:Saida.excluir)" } else { $nenhum })"
-        "$(Select-Texto 'Você decide se exclui' 'Your call to exclude')|$(if ($script:Saida.confirmar) { $script:Saida.confirmar } else { $nenhum })"
-        (Select-Texto "Logs olhados|últimos $Days dia(s)" "Logs checked|last $Days day(s)")
-        (Select-Texto "Versão|ArmorW $script:Versao, em homologação" "Version|ArmorW $script:Versao, under testing")
-    )
-    Save-Relatorio $linhas $Destino {
-        @{ Nome = (Select-Texto 'Resumo' 'Summary'); Xml = Format-ResumoAnalise $linhas $sobre }
-        $ordem = @(foreach ($p in $script:Pareceres) { $linhas | Where-Object { $_.Parecer -eq $p } })
-        @{ Nome = (Select-Texto 'Análise' 'Analysis'); Xml = Format-FolhaTabela $ordem $script:ColunasAnalise 'FA9917' }
-    }
-}
-
 function Show-Analise {
     param([object[]]$Fichas)
     foreach ($grupo in @{ Nome = 'Uso observado'; Cor = 'Red'; Texto = (Select-Texto 'Uso observado: estes devem quebrar algo' 'Usage found: these are likely to break something') }, @{ Nome = 'Confirmar antes'; Cor = 'Yellow'; Texto = (Select-Texto 'Indício: confirme com quem usa' 'Sign of use: confirm with whoever uses it') }) {
@@ -2013,11 +2188,11 @@ function Show-Analise {
     }
 }
 
-# Devolve as listas para -Exclude; quem decide é o analista.
+# Procura o que pode quebrar e deixa prontas as listas para -Exclude; quem decide é o analista. Devolve as fichas.
 function Invoke-Analise {
-    param([object[]]$Pendentes, $Catalogo, [string]$Destino)
+    param([object[]]$Pendentes)
     Write-Tela ''
-    Write-Tela $(if ($script:Ingles) { "Analyzing $($Pendentes.Count) pending control(s). Read-only; logs from the last $Days day(s)." } else { "Analisando $($Pendentes.Count) controle(s) pendente(s). Só leitura; logs dos últimos $Days dia(s)." })
+    Write-Tela $(if ($script:Ingles) { "What may break: looking for whoever depends on the $($Pendentes.Count) control(s) above. Read-only; logs from the last $Days day(s)." } else { "O que pode quebrar: procurando quem depende dos $($Pendentes.Count) controle(s) acima. Só leitura; logs dos últimos $Days dia(s)." })
     $fichas = @(Get-Analise $Pendentes)
     Show-Analise $fichas
     $usados = @($fichas | Where-Object { $_.Parecer -eq 'Uso observado' } | ForEach-Object { $_.Controle.id })
@@ -2028,7 +2203,6 @@ function Invoke-Analise {
     foreach ($id in $usados) { $script:Apontados[$id] = 'deve quebrar' }
     foreach ($id in $duvidas) { $script:Apontados[$id] = 'confirme antes' }
     Write-Registro 'ANALYZE' 'info' $(if ($script:Ingles) { "$($fichas.Count) control(s) analyzed: $($usados.Count) likely to break something, $($duvidas.Count) to confirm" } else { "$($fichas.Count) controle(s) analisado(s): $($usados.Count) deve(m) quebrar algo, $($duvidas.Count) a confirmar" }) ([ordered]@{ should_break = $script:Saida.excluir; confirm = $script:Saida.confirmar })
-    Export-Analise $fichas $Catalogo $Destino
     Write-Tela ''
     if ($script:Interativo) {
         if ($usados) { Write-Tela $(if ($script:Ingles) { "Likely to break: $($usados -join ', ')" } else { "Deve quebrar:  $($usados -join ', ')" }) -ForegroundColor Cyan }
@@ -2040,8 +2214,8 @@ function Invoke-Analise {
         Write-Tela $(if ($script:Ingles) { "Your call to exclude:     $($duvidas -join ',')" } else { "Você decide se exclui:  $($duvidas -join ',')" }) -ForegroundColor Cyan
         Write-Tela (Select-Texto '  Veja acima o motivo de cada um. Para não aplicar, inclua o número no -Exclude. O que não estiver lá será aplicado.' '  The reason for each one is above. To keep one from being applied, add its number to -Exclude. Whatever is not there will be applied.')
     }
-    Write-Tela $(if ($script:Ingles) { "Report: $($script:Saida.relatorio)" } else { "Relatório: $($script:Saida.relatorio)" })
     Write-Tela (Select-Texto 'Nenhum sinal não é garantia: o que só roda no fim do mês pode não aparecer aqui. Faça o piloto antes de expandir.' 'No sign of use is no guarantee: what only runs at month end may not show up here. Run a pilot before rolling out.')
+    return $fichas
 }
 
 # --- ações ----------------------------------------------------------------------------------
@@ -2156,100 +2330,280 @@ function Show-Mudanca {
     }
 }
 
-# O relatório da execução. $Antes é a máquina no começo; $Depois, no fim, só quando algo mudou.
-# $Resultados traz, por número do controle, o que esta execução fez; o que não está lá só foi verificado.
-function Export-Relatorio {
-    param([object[]]$Antes, [object[]]$Depois, [hashtable]$Resultados, $Catalogo, [string]$Destino, [string]$Copia = '')
-    $fora = @(Split-Lista $Exclude)
-    $agora = if ($Depois) { $Depois } else { $Antes }
-    $era = @{}
-    foreach ($a in $Antes) { $era[$a.Controle.id] = $a }
-    $base = [ordered]@{
-        Data = Get-Date -Format 's'; Maquina = $env:COMPUTERNAME; Baseline = $Catalogo.nome
-        Numero = ''; Secao = ''; Controle = ''; Impacto = ''; Resultado = ''; Onde = ''; ValorAnterior = ''; ValorAtual = ''; ValorRecomendado = ''
-        PorQue = ''; Justificativa = ''; RiscoConhecido = ''; Backup = $Copia
+# --- relatório do dia ---
+# Cada execução deixa uma linha de JSON em historico\<dia>.jsonl, e o Excel do dia é refeito a partir delas: um .xlsx
+# não aceita acréscimo. Situação, resultado e ação ficam em código; os textos vêm da tabela de controles.
+
+# O dia no histórico: 2026-12-30, ou 2026-12-30-MS2022 quando quem executa escolhe os controles de outro sistema,
+# que não podem se misturar com os desta máquina.
+function Get-Dia {
+    param([string]$Perfil)
+    $dia = Get-Date $script:Comeco -Format 'yyyy-MM-dd'
+    if ($Perfil -eq (Get-SistemaLocal).Perfil) { return $dia }
+    return "$dia-$($Perfil.ToUpper())"
+}
+
+# HOSTNAME-30-12-2026.xlsx
+function Get-ArquivoDia {
+    param([string]$Dia)
+    return Join-Path $BackupPath "$env:COMPUTERNAME-$($Dia -replace '^(\d{4})-(\d\d)-(\d\d)', '$3-$2-$1').xlsx"
+}
+
+function Get-PastaHistorico {
+    $pasta = Join-Path $BackupPath 'historico'
+    # Criada por outra pessoa antes de a pasta ser protegida: não dá para confiar no que ela diz
+    if ((Test-Path -LiteralPath $pasta) -and ((Test-Atalho $pasta) -or -not (Test-DonoConfiavel $pasta))) {
+        $outro = "historico-recusado-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        Rename-Item -LiteralPath $pasta -NewName $outro
+        Write-Tela (Select-Texto "A pasta historico não foi criada por um administrador. Guardei como $outro e comecei outra." "The historico folder was not created by an administrator. It was kept as $outro and a new one was started.") -Erro
     }
-    $nova = {
-        param($Campos)
-        $linha = [ordered]@{}
-        foreach ($c in $base.Keys) { $linha[$c] = if ($Campos.ContainsKey($c)) { $Campos[$c] } else { $base[$c] } }
-        New-Object PSObject -Property $linha
+    if (-not (Test-Path -LiteralPath $pasta)) {
+        $null = New-Item -ItemType Directory -Path $pasta
+        $null = Invoke-Nativo 'icacls.exe' @($pasta, '/setowner', '*S-1-5-32-544')
     }
-    $resumo = @(Get-Resumo $agora $(if ($Depois) { $Antes }))
-    $itens = @(foreach ($a in $agora) {
-        $c = $a.Controle
-        $nome = Select-Texto "controle $($c.id)" "control $($c.id)"
-        $porque = Select-Texto "O $nome já era atendido." "The $nome was already met."
-        $resultado = 'Já conforme'
+    return $pasta
+}
+
+function Read-Execucao {
+    param([string]$Dia)
+    $arquivo = Join-Path (Get-PastaHistorico) "$Dia.jsonl"
+    if (-not (Test-Path -LiteralPath $arquivo)) { return }
+    foreach ($linha in @(Get-Content -LiteralPath $arquivo -Encoding UTF8 | Where-Object { $_ })) {
+        try { $e = $linha | ConvertFrom-Json } catch { Write-Registro 'REPORT' 'aviso' (Select-Texto "Uma linha de $arquivo está cortada e ficou fora do relatório" "A line of $arquivo is cut short and was left out of the report") @{ result = 'unreadable' }; continue }
+        if ($e.maquina -eq $env:COMPUTERNAME) { $e }
+    }
+}
+
+# A execução como vai para o histórico. Sem $Agora, a máquina não pôde ser lida ou a execução parou no meio.
+function ConvertTo-Execucao {
+    param([object[]]$Agora = @(), [object[]]$Antes = @(), [hashtable]$Resultados = @{}, [object[]]$Fichas = @(), [string]$Perfil, [switch]$FotoNova, [switch]$Parou)
+    $era = @{}; foreach ($a in $Antes) { $era[$a.Controle.id] = $a }
+    $sera = @{}; foreach ($a in $Agora) { $sera[$a.Controle.id] = $a }
+    $lido = { param($A) if ($A) { @($A.Lidos) -join ' | ' } else { '' } }
+    $novo = {
+        param($A)
+        $c = $A.Controle
         # O que a correção grava. Quem já está certo, ou voltou ao que era, não tem correção de um dos lados
-        $mudancas = @(if ($a.Mudancas) { $a.Mudancas } else { $era[$c.id].Mudancas })
-        $recomendado = if ($mudancas) { @($mudancas | ForEach-Object { Format-Novo $_ }) -join ' | ' }
-        elseif ($a.Situacao -eq 'Conforme') { @($a.Lidos) -join ' | ' }
+        $mudancas = @(if ($A.Mudancas) { $A.Mudancas } elseif ($era.ContainsKey($c.id)) { $era[$c.id].Mudancas })
+        if ($mudancas) { @($mudancas | ForEach-Object { Format-Novo $_ }) -join ' | ' }
+        elseif ($A.Situacao -eq 'Conforme') { @($A.Lidos) -join ' | ' }
         else { @($c.itens | Where-Object { Test-Campo $_ 'valor' } | ForEach-Object { if ((Get-Campo $_ 'op') -eq 'existe') { (Select-Texto '(preenchido)' '(filled in)') } else { Format-PorTipo $c.tipo $_.valor } }) -join ' | ' }
-        if ($Resultados.ContainsKey($c.id)) {
-            $resultado = $Resultados[$c.id].Resultado
-            $porque = $Resultados[$c.id].Detalhe
+    }
+    # $estava começa em $null: no 5.1, o vazio de um $(if ...) sem resposta vira {} no JSON
+    return [ordered]@{
+        maquina = $env:COMPUTERNAME; versao = $script:Versao; perfil = $Perfil; acao = $script:Saida.acao; hora = Get-Date $script:Comeco -Format 'HH:mm'
+        escolha = $script:Escolha; fora = @($script:Fora); dias = $Days; foto = "$($script:Saida.backup)"; fotoNova = [bool]$FotoNova; parou = [bool]$Parou
+        resumo = @(if ($Agora) { Get-Resumo $Agora $Antes | ForEach-Object { $estava = $null; if ($_.Antes) { $estava = $_.Antes.Pct }; [ordered]@{ impacto = $_.Impacto; antes = $estava; agora = $_.Agora.Pct; texto = $_.Agora.Texto } } })
+        controles = @(foreach ($a in $Agora) { [ordered]@{ id = $a.Controle.id; situacao = $a.Situacao; atual = & $lido $a; novo = & $novo $a; erro = $(if ($a.Situacao -eq 'Erro de leitura') { $a.Erro } else { '' }) } })
+        mudancas = @(foreach ($n in $script:Niveis) { foreach ($a in $(if ($Agora) { $Agora } else { $Antes })) {
+                    $c = $a.Controle
+                    if ($c.nivel -ne $n -or -not $Resultados.ContainsKey($c.id)) { continue }
+                    [ordered]@{ id = $c.id; resultado = $Resultados[$c.id].Resultado; antes = & $lido $era[$c.id]; agora = & $lido $sera[$c.id]; porque = $Resultados[$c.id].Detalhe }
+                } })
+        analise = @(foreach ($f in $Fichas) {
+                [ordered]@{ id = $f.Controle.id; parecer = $f.Parecer; atual = & $lido $sera[$f.Controle.id]; novo = & $novo $sera[$f.Controle.id]; evidencia = (@($f.Fortes) + @($f.Indicios)) -join ' | '; naoVerificado = @($f.Falhas) -join ' | '; verificado = @($f.Limpos) -join ' | ' }
+            })
+    }
+}
+
+# Guarda a execução e atualiza o relatório. Problema aqui não pode fazer uma aplicação certa parecer que falhou.
+function Save-Execucao {
+    param([object[]]$Agora = @(), [object[]]$Antes = @(), [hashtable]$Resultados = @{}, [object[]]$Fichas = @(), $Catalogo, [switch]$FotoNova, [switch]$Parou, [switch]$SoGuardar)
+    $script:NoHistorico = $true
+    try {
+        $dia = Get-Dia $Catalogo.perfil
+        $linha = ConvertTo-Execucao -Agora $Agora -Antes $Antes -Resultados $Resultados -Fichas $Fichas -Perfil $Catalogo.perfil -FotoNova:$FotoNova -Parou:$Parou | ConvertTo-Json -Depth 5 -Compress
+        Add-Content -LiteralPath (Join-Path (Get-PastaHistorico) "$dia.jsonl") -Value $linha -Encoding UTF8
+        # No Ctrl+C a pessoa quer sair logo: o Excel fica para a execução seguinte
+        if ($SoGuardar) { return }
+        $arquivo = Save-Dia $dia $Catalogo
+        if ($arquivo) { $script:Saida.relatorio = $arquivo; Write-Tela "$(Select-Texto 'Relatório do dia:' 'Report of the day:') $arquivo" }
+        Clear-Historico $dia $Catalogo
+    }
+    catch {
+        $causa = Get-CausaErro $_
+        $texto = "$(Select-Texto 'O relatório do dia não foi atualizado' 'The report of the day was not updated'): $($causa.Motivo)"
+        Write-Registro 'REPORT' 'aviso' $texto ([ordered]@{ result = 'failure'; error = $causa.Codigo; reason = $causa.Motivo; fix = $causa.Solucao; where = $causa.Onde; detail = $causa.Detalhe })
+        if ($Silent) { $script:Mensagens += "$($causa.Codigo): $texto $($causa.Solucao)" } else { Write-Tela "$texto $($causa.Detalhe) $($causa.Solucao)" -ForegroundColor Yellow }
+    }
+}
+
+# Dia que já passou: se o relatório dele ficou para trás, porque estava aberto, atualiza. Depois o histórico sai.
+function Clear-Historico {
+    param([string]$Hoje, $Catalogo)
+    foreach ($a in @(Get-ChildItem -LiteralPath (Get-PastaHistorico) -File | Where-Object { $_.Name -match '^\d{4}-\d\d-\d\d(-\w+)?\.jsonl$' })) {
+        # Só os do mesmo sistema: os outros esperam uma execução com o mesmo -Role
+        if ($a.BaseName -ge $Hoje -or $a.BaseName.Substring(10) -ne $Hoje.Substring(10)) { continue }
+        $relatorio = Get-Item -LiteralPath (Get-ArquivoDia $a.BaseName) -ErrorAction SilentlyContinue
+        if ($relatorio -and $relatorio.LastWriteTime -lt $a.LastWriteTime -and -not (Save-Dia $a.BaseName $Catalogo)) { continue }
+        Remove-Item -LiteralPath $a.FullName -Force
+    }
+}
+
+function Format-Quantidade {
+    param([int]$Numero, [string]$Um, [string]$Varios)
+    return "$Numero $(if ($Numero -eq 1) { $Um } else { $Varios })"
+}
+
+# O que aconteceu em uma execução, em uma linha.
+function Format-Execucao {
+    param($Execucao)
+    $e = $Execucao
+    $conta = { param([string]$Campo, [string]$Valor, [string]$Lista) @($e.$Lista | Where-Object { $_.$Campo -eq $Valor }).Count }
+    $falhas = & $conta 'resultado' 'Falhou' 'mudancas'
+    $semFalha = if ($falhas) { Select-Texto "$falhas com falha" "$falhas failed" } else { Select-Texto 'nenhuma falha' 'no failures' }
+    if ($e.parou) { return (Select-Texto 'Parou no meio. Rode o Check para ver como ficou; para desfazer, use o Restore.' 'Stopped halfway. Run Check to see how it was left; to undo it, use Restore.') }
+    switch ($e.acao) {
+        'check' { if ($e.fotoNova) { Select-Texto "Foto e backup $($e.foto)" "Snapshot and backup $($e.foto)" } else { Select-Texto "Nada mudou desde o backup $($e.foto)" "Nothing changed since backup $($e.foto)" } }
+        'analyze' {
+            $partes = @(Format-Quantidade @($e.analise).Count (Select-Texto 'mudaria' 'would change') (Select-Texto 'mudariam' 'would change'))
+            $partes += Format-Quantidade (& $conta 'parecer' 'Uso observado' 'analise') (Select-Texto 'deve quebrar algo' 'likely to break something') (Select-Texto 'devem quebrar algo' 'likely to break something')
+            $partes += "$(& $conta 'parecer' 'Confirmar antes' 'analise') $(Select-Texto 'a confirmar' 'to confirm')"
+            $partes -join ', '
         }
-        elseif ($a.Situacao -ne 'Conforme') {
-            $resultado = if ($a.Situacao -in 'Não se aplica', 'Corrigir à mão', 'Conferir à mão') { $a.Situacao } else { 'Não aplicado' }
-            $porque = switch ($a.Situacao) {
-                'Pendente' { if ($fora -contains $c.id) { (Select-Texto 'Excluído por quem executou, com -Exclude ou sem marcar no modo interativo.' 'Excluded by whoever ran it, with -Exclude or by not selecting it in interactive mode.') } else { $(if ($script:Ingles) { "Pending: outside what was requested in this run ($(Get-Nome $c.nivel) level)." } else { "Pendente: fora do que foi pedido nesta execução (nível $($c.nivel))." }) } }
-                'Falta parâmetro' { (Select-Texto 'Depende de um texto do ambiente: -AdministratorName, -GuestName, -LegalNoticeTitle ou -LegalNoticeText.' 'Depends on a text of your environment: -AdministratorName, -GuestName, -LegalNoticeTitle or -LegalNoticeText.') }
-                'Só por GPO' { (Select-Texto 'Política do domínio: só vale em uma GPO na raiz do domínio, como a Default Domain Policy. O modelo de GPO (-ExportGpo) traz o valor.' 'Domain policy: it only works in a GPO at the domain root, such as the Default Domain Policy. The GPO guide (-ExportGpo) has the value.') }
-                'Corrigir à mão' { $(if ($script:Ingles) { "ArmorW checks it but does not fix it by itself. How to fix: $($c.mao)" } else { "O ArmorW confere, mas não corrige sozinho. Como resolver: $($c.mao)" }) }
-                'Conferir à mão' { $(if ($script:Ingles) { "ArmorW cannot check this one. $($c.mao)" } else { "O ArmorW não sabe conferir este. $($c.mao)" }) }
-                'Não se aplica' { (Select-Texto 'O recurso não existe nesta máquina, ou nenhum usuário está com sessão aberta.' 'The feature does not exist on this machine, or no user is signed in.') }
-                default { $(if ($script:Ingles) { "Could not read it: $($a.Erro)" } else { "Não consegui ler: $($a.Erro)" }) }
+        'apply' {
+            if (-not $e.mudancas) { Select-Texto 'Nada a aplicar na seleção' 'Nothing to apply in the selection' }
+            else {
+                $partes = @((Format-Quantidade (& $conta 'resultado' 'Aplicado' 'mudancas') (Select-Texto 'aplicado' 'applied') (Select-Texto 'aplicados' 'applied')), $semFalha)
+                if ($e.fora) { $partes += "$(@($e.fora).Count) $(Select-Texto 'de fora' 'left out')" }
+                "$($partes -join ', ')$(if ($e.fotoNova) { Select-Texto '. Sem Check antes, a foto foi tirada na hora' '. With no Check before, the snapshot was taken on the spot' })"
             }
         }
-        & $nova @{
-            Numero = $c.id; Secao = $c.secao; Controle = $c.titulo; Impacto = $c.nivel; Resultado = $resultado; Onde = @($c.itens | ForEach-Object { Get-Onde $_ }) -join ' | '
-            ValorAnterior = @($era[$c.id].Lidos) -join ' | '; ValorAtual = @($a.Lidos) -join ' | '; ValorRecomendado = $recomendado; PorQue = $porque
-            Justificativa = $c.justificativa; RiscoConhecido = $c.motivo
+        'restore' {
+            $partes = @()
+            $partes += Format-Quantidade (& $conta 'resultado' 'Restaurado' 'mudancas') (Select-Texto 'voltou ao que era' 'went back to what it was') (Select-Texto 'voltaram ao que eram' 'went back to what they were')
+            $partes += $semFalha
+            $partes -join ', '
         }
-    })
-    $ordenar = { param($Lista) foreach ($n in $script:Niveis) { $Lista | Where-Object { $_.Impacto -eq $n } } }
-    $faltam = @(& $ordenar @($itens | Where-Object { $_.Resultado -in 'Não aplicado', 'Seria aplicado', 'Falhou', 'Corrigir à mão', 'Restaurado' }))
-    $mudaram = @(& $ordenar @($itens | Where-Object { $_.Resultado -in 'Aplicado', 'Restaurado', 'Seria aplicado', 'Falhou' }))
-    $falta = @(foreach ($n in $script:Niveis) {
-            $q = @($faltam | Where-Object { $_.Impacto -eq $n -and ($_.Resultado -in 'Seria aplicado', 'Falhou', 'Restaurado' -or $_.PorQue -match '^(Pendente|Excluído|Pending|Excluded)') }).Count
-            if ($q) { @{ Nivel = $n; Quantos = $q; Comando = Get-Comando "-Action Apply -Level $($script:NiveisIngles[$n])" } }
+    }
+}
+
+# Refaz o Excel de um dia inteiro. Devolve o arquivo gravado, ou vazio se não deu.
+function Save-Dia {
+    param([string]$Dia, $Catalogo)
+    $execucoes = @(Read-Execucao $Dia)
+    $lidas = @($execucoes | Where-Object { $_.controles })
+    if (-not $lidas) { return '' }
+    $primeira = $lidas[0]; $ultima = $lidas[-1]
+    $controle = @{}; foreach ($c in $Catalogo.controles) { $controle[$c.id] = $c }
+    $data = if ($Dia -match '^(\d{4})-(\d\d)-(\d\d)') { Select-Texto "$($Matches[3])/$($Matches[2])/$($Matches[1])" $Matches[0] }
+
+    $base = [ordered]@{
+        Aba = ''; Data = $Dia.Substring(0, 10); Hora = ''; Maquina = $env:COMPUTERNAME; Baseline = $Catalogo.nome; Acao = ''; Numero = ''; Secao = ''; Controle = ''; Impacto = ''; Resultado = ''; Parecer = ''
+        Onde = ''; ValorAnterior = ''; ValorAtual = ''; ValorRecomendado = ''; PorQue = ''; Evidencia = ''; Verificado = ''; NaoVerificado = ''; Recomendacao = ''; RiscoConhecido = ''; Justificativa = ''; Backup = ''
+    }
+    $nova = {
+        param([string]$Aba, $C, $Campos)
+        $linha = [ordered]@{}
+        foreach ($campo in $base.Keys) { $linha[$campo] = if ($Campos.ContainsKey($campo)) { $Campos[$campo] } else { $base[$campo] } }
+        $linha.Aba = $Aba
+        if ($C) {
+            $linha.Numero = $C.id; $linha.Secao = $C.secao; $linha.Controle = $C.titulo; $linha.Impacto = $C.nivel; $linha.RiscoConhecido = $C.motivo; $linha.Justificativa = $C.justificativa
+            $linha.Onde = @($C.itens | ForEach-Object { Get-Onde $_ }) -join ' | '
+        }
+        New-Object PSObject -Property $linha
+    }
+
+    # O que mudou, na ordem em que mudou, e quem ficou de fora por escolha
+    $mudou = @{}; $excluido = @{}; $analisado = @{}
+    $mudancas = @(foreach ($e in $execucoes) {
+            foreach ($id in @($e.fora)) {
+                $excluido[$id] = $e.hora
+                # Vale a última decisão: quem deixou de fora depois não quer mais saber da falha ou da volta de antes
+                if ($mudou.ContainsKey($id) -and $mudou[$id].Resultado -ne 'Aplicado') { $mudou.Remove($id) }
+            }
+            foreach ($f in @($e.analise)) { $analisado[$f.id] = @{ Ficha = $f; Hora = $e.hora } }
+            foreach ($m in @($e.mudancas)) {
+                $mudou[$m.id] = @{ Resultado = $m.resultado; Hora = $e.hora; PorQue = $m.porque }
+                if ($controle.ContainsKey($m.id)) { & $nova 'Mudanças' $controle[$m.id] @{ Hora = $e.hora; Acao = $script:NomesAcao[$e.acao]; Resultado = $m.resultado; ValorAnterior = $m.antes; ValorAtual = $m.agora; PorQue = $m.porque; Backup = $e.foto } }
+            }
         })
 
-    $feitos = @($mudaram | Where-Object { $_.Resultado -ne 'Falhou' }).Count
-    $falharam = @($mudaram | Where-Object { $_.Resultado -eq 'Falhou' }).Count
-    $total = $resumo[0]
-    $evolucao = if ($Depois) { Get-Evolucao $total.Antes $total.Agora } else { $total.Agora.Texto }
-    $dia = Get-Date -Format $(Select-Texto 'dd/MM/yyyy' 'yyyy-MM-dd')
-    $frase = switch ($script:Saida.acao) {
-        'apply' {
-            if ($Depois) { $(if ($script:Ingles) { "On $dia, $feitos control(s) were applied$(if ($falharam) { " and $falharam failed" }). Baseline compliance $evolucao." } else { "Em $dia, $feitos controle(s) aplicado(s)$(if ($falharam) { " e $falharam com falha" }). A adesão à baseline $evolucao." }) }
-            else { Select-Texto "Em ${dia}, nada a aplicar na seleção. A adesão à baseline é de $evolucao." "On $dia, there was nothing to apply in the selection. Baseline compliance is $evolucao." }
-        }
-        'restore' { $(if ($script:Ingles) { "On $dia, $feitos control(s) went back to the backup$(if ($falharam) { " and $falharam failed" }). Baseline compliance $evolucao." } else { "Em $dia, $feitos controle(s) voltaram ao backup$(if ($falharam) { " e $falharam com falha" }). A adesão à baseline $evolucao." }) }
-        'simulate' { Select-Texto "Simulação de ${dia}: $feitos controle(s) mudariam. A adesão à baseline hoje é de $evolucao." "Simulation of ${dia}: $feitos control(s) would change. Baseline compliance today is $evolucao." }
-        default { Select-Texto "Foto do ambiente em ${dia}: a adesão à baseline é de $evolucao." "Snapshot of the environment on ${dia}: baseline compliance is $evolucao." }
-    }
-    $acoes = if ($script:Ingles) { @{ check = 'Check: read-only'; simulate = 'Simulate: nothing was changed'; apply = 'Apply'; restore = 'Restore' } } else { @{ check = 'Check (verificar): só leitura'; simulate = 'Simulate (simular): nada foi alterado'; apply = 'Apply (aplicar)'; restore = 'Restore (restaurar)' } }
+    # Como a máquina está na última leitura do dia
+    $itens = @(foreach ($s in $ultima.controles) {
+            if (-not $controle.ContainsKey($s.id)) { continue }
+            $c = $controle[$s.id]
+            $antes = if ($mudou.ContainsKey($s.id)) { $mudou[$s.id] } else { @{ Resultado = ''; Hora = ''; PorQue = '' } }
+            $resultado = if ($s.situacao -in 'Não se aplica', 'Corrigir à mão', 'Conferir à mão') { $s.situacao } else { 'Não aplicado' }
+            $porque = switch ($s.situacao) {
+                'Conforme' {
+                    if ($antes.Resultado -eq 'Aplicado') { $resultado = 'Aplicado'; "$(Select-Texto "Aplicado às $($antes.Hora)." "Applied at $($antes.Hora).") $($antes.PorQue)" }
+                    else { $resultado = 'Já conforme'; Select-Texto "O controle $($c.id) já era atendido." "Control $($c.id) was already met." }
+                }
+                'Pendente' {
+                    if ($antes.Resultado -in 'Falhou', 'Restaurado') { $resultado = $antes.Resultado; "$($antes.Hora): $($antes.PorQue)" }
+                    elseif ($antes.Resultado -eq 'Aplicado') { Select-Texto "Foi aplicado às $($antes.Hora), mas não ficou. Outra ferramenta pode mandar neste item: rode gpresult /h gpo.html e procure a GPO; se não houver, veja o antivírus." "It was applied at $($antes.Hora), but it did not stay. Another tool may control this item: run gpresult /h gpo.html and look for the GPO; if there is none, check the antivirus." }
+                    elseif ($excluido.ContainsKey($c.id)) { Select-Texto "Excluído por quem executou às $($excluido[$c.id]), com -Exclude ou sem marcar no modo interativo." "Excluded by whoever ran it at $($excluido[$c.id]), with -Exclude or by not selecting it in interactive mode." }
+                    else { Select-Texto "Pendente: não atende ao valor recomendado (nível $($c.nivel))." "Pending: it does not meet the recommended value ($(Get-Nome $c.nivel) level)." }
+                }
+                'Falta parâmetro' { Select-Texto 'Depende de um texto do ambiente: -AdministratorName, -GuestName, -LegalNoticeTitle ou -LegalNoticeText.' 'Depends on a text of your environment: -AdministratorName, -GuestName, -LegalNoticeTitle or -LegalNoticeText.' }
+                'Só por GPO' { Select-Texto 'Política do domínio: só vale em uma GPO na raiz do domínio, como a Default Domain Policy. O modelo de GPO (-ExportGpo) traz o valor.' 'Domain policy: it only works in a GPO at the domain root, such as the Default Domain Policy. The GPO guide (-ExportGpo) has the value.' }
+                'Corrigir à mão' { Select-Texto "O ArmorW confere, mas não corrige sozinho. Como resolver: $($c.mao)" "ArmorW checks it but does not fix it by itself. How to fix: $($c.mao)" }
+                'Conferir à mão' { Select-Texto "O ArmorW não sabe conferir este. $($c.mao)" "ArmorW cannot check this one. $($c.mao)" }
+                'Não se aplica' { Select-Texto 'O recurso não existe nesta máquina, ou nenhum usuário está com sessão aberta.' 'The feature does not exist on this machine, or no user is signed in.' }
+                default { Select-Texto "Não consegui ler: $($s.erro)" "Could not read it: $($s.erro)" }
+            }
+            & $nova 'Controles' $c @{ Hora = $ultima.hora; Resultado = $resultado; ValorAtual = $s.atual; ValorRecomendado = $s.novo; PorQue = $porque; Backup = $ultima.foto }
+        })
+    $como = @{}; foreach ($i in $itens) { $como[$i.Numero] = $i.Resultado }
+    $analise = @(foreach ($p in $script:Pareceres) { foreach ($c in $Catalogo.controles) {
+                if (-not $analisado.ContainsKey($c.id) -or $analisado[$c.id].Ficha.parecer -ne $p) { continue }
+                $f = $analisado[$c.id].Ficha
+                & $nova 'Análise' $c @{ Hora = $analisado[$c.id].Hora; Parecer = $p; Resultado = "$($como[$c.id])"; ValorAnterior = $f.atual; ValorRecomendado = $f.novo; Evidencia = $f.evidencia; Verificado = $f.verificado; NaoVerificado = $f.naoVerificado; Recomendacao = $script:Dicas[$p] }
+            } })
+
+    # A adesão de cada nível no começo e no fim do dia
+    $resumo = @(foreach ($r in $ultima.resumo) {
+            $um = $primeira.resumo | Where-Object { $_.impacto -eq $r.impacto } | Select-Object -First 1
+            $estava = if (-not $um) { $r.agora } elseif ($null -ne $um.antes) { $um.antes } else { $um.agora }
+            @{ Impacto = $r.impacto; Antes = @{ Pct = $estava }; Agora = @{ Pct = $r.agora; Texto = $r.texto } }
+        })
+    $geral = $resumo[0]
+    $evoluiu = $mudancas.Count -gt 0 -or $geral.Antes.Pct -ne $geral.Agora.Pct
+    $linhaTempo = @(foreach ($e in $execucoes) {
+            $r = $e.resumo | Select-Object -First 1
+            $adesao = if (-not $r -or $null -eq $r.agora) { '-' } elseif ($null -ne $r.antes) { "$(Format-Pct $r.antes) → $(Format-Pct $r.agora)" } else { Format-Pct $r.agora }
+            & $nova 'Execuções' $null @{ Hora = $e.hora; Acao = "$($script:NomesAcao[$e.acao]) $($e.escolha)".Trim(); PorQue = Format-Execucao $e; Resultado = $adesao; Backup = $(if ($e.acao -eq 'apply' -and $e.foto) { $e.foto } else { '-' }) }
+        })
+    $soma = { param([string]$Qual, [string]$Um, [string]$Varios) $q = @($mudancas | Where-Object { $_.Resultado -eq $Qual }).Count; if ($q) { Format-Quantidade $q $Um $Varios } }
+    $partes = @(
+        & $soma 'Aplicado' (Select-Texto 'aplicado' 'applied') (Select-Texto 'aplicados' 'applied')
+        & $soma 'Falhou' (Select-Texto 'com falha' 'failed') (Select-Texto 'com falha' 'failed')
+        & $soma 'Restaurado' (Select-Texto 'restaurado' 'restored') (Select-Texto 'restaurados' 'restored')
+    )
+    # O primeiro diz do que se fala: "6 controles aplicados, 3 restaurados"
+    if ($partes) { $partes[0] = $partes[0] -replace '^1 ', "1 $(Select-Texto 'controle' 'control') " -replace '^(\d+) (?!control)', "`$1 $(Select-Texto 'controles' 'controls') " }
+    $frase = if ($evoluiu) { Select-Texto "Em ${data}: $(if ($partes) { "$($partes -join ', '). " })A adesão à baseline $(Get-Evolucao $geral.Antes $geral.Agora)." "On ${data}: $(if ($partes) { "$($partes -join ', '). " })Baseline compliance $(Get-Evolucao $geral.Antes $geral.Agora)." }
+    else { Select-Texto "Foto da máquina em ${data}: a adesão à baseline é de $($geral.Agora.Texto)." "Snapshot of the machine on ${data}: baseline compliance is $($geral.Agora.Texto)." }
+
+    $ordenar = { param($Lista) foreach ($n in $script:Niveis) { $Lista | Where-Object { $_.Impacto -eq $n } } }
+    $faltam = @(& $ordenar @($itens | Where-Object { $_.Resultado -in 'Não aplicado', 'Falhou', 'Corrigir à mão', 'Restaurado' }))
+    $pendentes = @($ultima.controles | Where-Object { $_.situacao -eq 'Pendente' -and $controle.ContainsKey($_.id) })
+    $falta = @(foreach ($n in $script:Niveis) {
+            $q = @($pendentes | Where-Object { $controle[$_.id].nivel -eq $n }).Count
+            if ($q) { @{ Nivel = $n; Quantos = $q; Comando = Get-Comando "-Action Apply -Level $($script:NiveisIngles[$n])" } }
+        })
+    $olhados = @($execucoes | Where-Object { $_.acao -eq 'analyze' } | Select-Object -Last 1)
     $sobre = @(
         "$(Select-Texto 'Máquina' 'Machine')|$env:COMPUTERNAME, $((Get-SistemaLocal).Nome)"
-        "$(Select-Texto 'Ação' 'Action')|$($acoes[$script:Saida.acao])"
-        "$(Select-Texto 'Backup' 'Backup')|$(if ($Copia) { $Copia } else { Select-Texto 'nenhum: nada foi alterado' 'none: nothing was changed' })"
         (Select-Texto 'Baseline|Hardening customizado, com base no CIS' 'Baseline|Customized hardening, based on CIS')
+        if ($olhados) { Select-Texto "Logs do Analyze|últimos $($olhados[0].dias) dia(s)" "Analyze logs|last $($olhados[0].dias) day(s)" }
         (Select-Texto "Versão|ArmorW $script:Versao, em homologação: uso em produção ainda não validado" "Version|ArmorW $script:Versao, under testing: not validated for production use yet")
     )
-    $linhas = @($resumo | ForEach-Object { & $nova @{ Numero = 'RESUMO'; Controle = $_.Controle; Impacto = $(if ($_.Impacto -eq 'proprios') { 'todos' } else { $_.Impacto }); Resultado = $(if ($_.Antes) { Get-Evolucao $_.Antes $_.Agora } else { $_.Agora.Texto }) } }) + $itens
-    Save-Relatorio $linhas $Destino {
+    $linhas = @($resumo | ForEach-Object {
+            $proprio = $_.Impacto -eq 'proprios'
+            & $nova 'Resumo' $null @{ Numero = 'RESUMO'; Controle = $(if ($proprio) { Select-Texto 'Controles próprios' 'Own controls' } else { Select-Texto 'Adesão à baseline' 'Baseline compliance' }); Impacto = $(if ($proprio) { 'todos' } else { $_.Impacto }); Resultado = $(if ($evoluiu) { Get-Evolucao $_.Antes $_.Agora } else { $_.Agora.Texto }) }
+        }) + $linhaTempo + $mudancas + $analise + $itens
+    return Save-Relatorio $linhas (Get-ArquivoDia $Dia) {
         $daBase = @($itens | Where-Object { -not (Test-Proprio $_.Numero) })
         $proprios = @($itens | Where-Object { Test-Proprio $_.Numero })
-        @{ Nome = (Select-Texto 'Resumo' 'Summary'); Xml = Format-ResumoAdesao $daBase $resumo $falta $sobre $frase }
-        if ($script:Saida.acao -eq 'simulate') { @{ Nome = (Select-Texto 'O que mudaria' 'What would change'); Xml = Format-FolhaTabela $mudaram $script:ColunasSimulacao '6CB33F' (Select-Texto 'Nada mudaria.' 'Nothing would change.') } }
-        elseif ($Depois) { @{ Nome = (Select-Texto 'O que mudou' 'What changed'); Xml = Format-FolhaTabela $mudaram $script:ColunasMudancas '6CB33F' (Select-Texto 'Nada mudou.' 'Nothing changed.') } }
+        @{ Nome = (Select-Texto 'Resumo' 'Summary'); Xml = Format-ResumoDia $daBase $linhaTempo $resumo $evoluiu $falta $analise $sobre $frase $data }
+        if ($mudancas) { @{ Nome = (Select-Texto 'Mudanças' 'Changes'); Xml = Format-FolhaTabela $mudancas $script:ColunasMudancas '6CB33F' } }
+        if ($analise) { @{ Nome = (Select-Texto 'Análise' 'Analysis'); Xml = Format-FolhaTabela $analise $script:ColunasAnalise 'FA9917' } }
         @{ Nome = (Select-Texto 'Pendentes' 'Pending'); Xml = Format-FolhaTabela $faltam $script:ColunasPendentes 'FA9917' (Select-Texto 'Nada pendente.' 'Nothing pending.') }
         @{ Nome = (Select-Texto 'Controles' 'Controls'); Xml = Format-FolhaTabela $daBase $script:ColunasControles '0078AC' }
         if ($proprios) { @{ Nome = (Select-Texto 'Próprios' 'Own controls'); Xml = Format-FolhaTabela $proprios $script:ColunasControles '003B5C' } }
     }
-    Write-Tela "$(Select-Texto 'Relatório:' 'Report:') $($script:Saida.relatorio)"
 }
 
 # A adesão geral, por nível e a dos controles próprios. Antes só existe quando algo mudou.
@@ -2296,13 +2650,12 @@ function Show-AvisoFull {
 function Invoke-Aplicacao {
     param([object[]]$Avaliacao, [object[]]$Tudo, [string]$PerfilEscolhido, $Catalogo)
     $pendentes = @($Avaliacao | Where-Object { $_.Situacao -eq 'Pendente' })
-    $id = Get-Date -Format 'yyyyMMdd-HHmmss' # o relatório leva o mesmo nome da pasta do backup
-    $pasta = Join-Path $BackupPath $id
-    $null = New-Item -ItemType Directory -Path $pasta
-
-    # Fotografia completa das duas políticas que não ficam no registro, para consulta
-    $null = Read-PoliticaSeguranca (Join-Path $pasta 'politica-local.inf')
-    $null = Read-Auditoria (Join-Path $pasta 'auditoria.csv')
+    $foto = Get-FotoAtual $PerfilEscolhido
+    $tirada = -not $foto
+    if ($tirada) {
+        $foto = Save-Foto $Tudo $PerfilEscolhido -Automatica
+        Write-Tela (Select-Texto "Não havia um Check antes: tirei a foto da máquina e salvei o backup em $($foto.Pasta)" "There was no Check before: the snapshot was taken and the backup was saved to $($foto.Pasta)") -ForegroundColor Yellow
+    }
 
     $itens = @()
     foreach ($a in $pendentes) {
@@ -2312,22 +2665,20 @@ function Invoke-Aplicacao {
             $itens += $i
         }
     }
+    $pasta = $foto.Pasta
+    $id = Get-NovoCarimbo $pasta 'apply-{0}.json'
     $estado = [ordered]@{
         armor = $script:Versao; id = $id; maquina = $env:COMPUTERNAME; perfil = $PerfilEscolhido
         niveis = @($pendentes | ForEach-Object { $_.Controle.nivel } | Select-Object -Unique); itens = @($itens)
     }
-    # O backup vai para o disco antes da primeira mudança: se cair no meio, dá para voltar
-    $arquivo = Join-Path $pasta 'estado.json'
-    Set-Content -LiteralPath $arquivo -Value ($estado | ConvertTo-Json -Depth 6) -Encoding UTF8
-    $conferido = Get-Content -LiteralPath $arquivo -Raw -Encoding UTF8 | ConvertFrom-Json
-    if (@($conferido.itens).Count -ne $itens.Count) { Exit-ComErro 'BACKUP_MISMATCH' (Select-Texto 'O backup gravado não confere com o que foi lido. Nada foi alterado.' 'The saved backup does not match what was read. Nothing was changed.') `
-            (Select-Texto 'Confira o espaço e a saúde do disco e rode de novo.' 'Check the disk space and health and run it again.') }
-    $null = Invoke-Nativo 'icacls.exe' @($pasta, '/setowner', '*S-1-5-32-544', '/T')
-    Write-Tela (Select-Texto "Backup salvo em $pasta" "Backup saved to $pasta")
-    Write-Registro 'BACKUP' 'info' (Select-Texto "Backup salvo em $pasta" "Backup saved to $pasta") ([ordered]@{ result = 'success'; backup = $id; items = $itens.Count })
-    $script:Saida.mudou = $true; $script:Saida.reiniciar = $true; $script:Saida.backup = $id
+    # A anotação vai para o disco antes da primeira mudança: se cair no meio, dá para voltar
+    $arquivo = Join-Path $pasta "apply-$id.json"
+    Save-Backup $arquivo $estado
+    Protect-Backup $arquivo
+    Write-Registro 'BACKUP' 'info' (Select-Texto "Valores anteriores anotados em $arquivo" "Previous values written to $arquivo") ([ordered]@{ result = 'success'; backup = $foto.Nome; items = $itens.Count })
+    $script:Saida.mudou = $true; $script:Saida.reiniciar = $true; $script:Saida.backup = $foto.Nome
 
-    $arquivoChaves = Join-Path $pasta 'chaves-criadas.txt'
+    $arquivoChaves = Join-Path $pasta "apply-$id-chaves.txt"
     $secedit = @(); $erros = @{}
     foreach ($a in $pendentes) {
         $c = $a.Controle
@@ -2348,7 +2699,7 @@ function Invoke-Aplicacao {
         }
         catch { $erros[$a.Controle.id] = Get-CausaErro $_ }
     }
-    $codigoPolitica = Write-PoliticaSeguranca $secedit $pasta 'aplicar'
+    $codigoPolitica = Write-PoliticaSeguranca $secedit $pasta "apply-$id"
 
     # Só conta como aplicado o que, relido do sistema, está conforme
     $depois = @(Get-Avaliacao @($pendentes | ForEach-Object { $_.Controle }) (Get-PastaTrabalho))
@@ -2364,7 +2715,7 @@ function Invoke-Aplicacao {
         elseif ($codigoPolitica -and $d.Controle.tipo -in 'sistema', 'direito') {
             @{
                 Codigo = 'SECEDIT_FAILED'; Motivo = (Select-Texto "O secedit não gravou a política local (código $codigoPolitica)." "secedit did not write the local policy (code $codigoPolitica)."); Onde = 'Write-PoliticaSeguranca'; Detalhe = ''
-                Solucao = $(if ($script:Ingles) { "Open $(Join-Path $pasta 'aplicar.log'): it shows which line was refused." } else { "Abra $(Join-Path $pasta 'aplicar.log'): ele mostra qual linha foi recusada." })
+                Solucao = $(if ($script:Ingles) { "Open $(Join-Path $pasta "apply-$id.log"): it shows which line was refused." } else { "Abra $(Join-Path $pasta "apply-$id.log"): ele mostra qual linha foi recusada." })
             }
         }
         else {
@@ -2383,10 +2734,12 @@ function Invoke-Aplicacao {
     Write-Tela $(if ($script:Ingles) { "$($depois.Count - $falhas) control(s) applied, $falhas failed." } else { "$($depois.Count - $falhas) controles aplicados, $falhas com falha." }) -ForegroundColor $(if ($falhas) { 'Yellow' } else { 'Green' })
     Write-Tela "$(Select-Texto 'Adesão à baseline:' 'Baseline compliance:') $(Get-Evolucao (Get-Adesao $Tudo) (Get-Adesao $final))." -ForegroundColor Cyan
     if (Get-Proprio $final) { Write-Tela "$(Select-Texto 'Controles próprios:' 'Own controls:') $(Get-Evolucao (Get-Adesao $Tudo -Proprios) (Get-Adesao $final -Proprios))." -ForegroundColor Cyan }
-    Export-Relatorio $Tudo $final $resultados $Catalogo (Join-Path $BackupPath "$id-Apply.xlsx") $id
+    Save-Execucao -Agora $final -Antes $Tudo -Resultados $resultados -Catalogo $Catalogo -FotoNova:$tirada
+    Write-Tela ''
     Write-Tela (Select-Texto 'Reinicie a máquina: serviços, SMB, LSASS e firewall só leem parte disso na partida.' 'Restart the machine: services, SMB, LSASS and the firewall only read part of this at startup.')
+    Write-Tela (Select-Texto 'Depois de reiniciar, rode o Check: ele confere o que ficou e salva o backup deste ponto. Sem ele, o Restore desfaz o próximo nível junto com este.' 'After restarting, run Check: it verifies what stayed and saves the backup of this point. Without it, Restore undoes the next level together with this one.') -ForegroundColor Yellow
     Show-Proximo $final
-    Write-Tela $(if ($script:Ingles) { "To undo: $(Get-Comando "-Action Restore -Backup $id")" } else { "Para desfazer: $(Get-Comando "-Action Restore -Backup $id")" })
+    Write-Tela "$(Select-Texto 'Para desfazer' 'To undo'): $(Get-Comando "-Action Restore -Backup $($foto.Nome)")"
     $script:Saida.aplicados = $depois.Count - $falhas; $script:Saida.falhas = $falhas
     $script:Saida.adesao_antes = (Get-Adesao $Tudo).Pct; $script:Saida.adesao = (Get-Adesao $final).Pct; $script:Saida.adesao_proprios = (Get-Adesao $final -Proprios).Pct
     return ($falhas -eq 0)
@@ -2410,16 +2763,24 @@ function Test-ItemConhecido {
     return $false
 }
 
+# Confere uma aplicação antes de desfazer. Roda para todas antes da primeira: descobrir um problema na segunda
+# deixaria a máquina no meio do caminho.
+function Assert-Backup {
+    param($Registro)
+    if (-not $Registro.Estado) { Exit-ComErro 'BACKUP_UNREADABLE' $(if ($script:Ingles) { "Could not read $($Registro.Arquivo). Nothing was restored." } else { "Não consegui ler $($Registro.Arquivo). Nada foi restaurado." }) `
+            (Select-Texto 'O arquivo foi cortado, por disco cheio ou queda de energia. Os valores de antes estão em valores.json, na mesma pasta.' 'The file was cut short, by a full disk or a power loss. The previous values are in valores.json, in the same folder.') }
+    if (-not (Test-DonoConfiavel $Registro.Pasta) -or -not (Test-DonoConfiavel $Registro.Arquivo)) { Exit-ComErro 'BACKUP_OWNER' $(if ($script:Ingles) { "Backup $($Registro.Foto) is not owned by an administrator. It will not be restored." } else { "O backup $($Registro.Foto) não pertence a um administrador. Não vou restaurar." }) `
+            (Select-Texto 'Alguém sem permissão pode ter mexido nele. Descubra quem é o dono da pasta antes de confiar no conteúdo.' 'Someone without permission may have changed it. Find out who owns the folder before trusting its content.') }
+    if ($Registro.Estado.maquina -ne $env:COMPUTERNAME) { Exit-ComErro 'BACKUP_OTHER_MACHINE' $(if ($script:Ingles) { "Backup $($Registro.Foto) belongs to another machine ($($Registro.Estado.maquina))." } else { "O backup $($Registro.Foto) é de outra máquina ($($Registro.Estado.maquina))." }) `
+            (Select-Texto 'Restaure na máquina de origem. Os valores de uma não servem para a outra.' 'Restore it on the machine it came from. The values of one do not fit the other.') }
+}
+
 function Restore-Backup {
     param($Registro)
     $estado = $Registro.Estado
-    if (-not (Test-DonoConfiavel $Registro.Pasta) -or -not (Test-DonoConfiavel $Registro.Arquivo)) { Exit-ComErro 'BACKUP_OWNER' $(if ($script:Ingles) { "Backup $($Registro.Nome) is not owned by an administrator. It will not be restored." } else { "O backup $($Registro.Nome) não pertence a um administrador. Não vou restaurar." }) `
-            (Select-Texto 'Alguém sem permissão pode ter mexido nele. Descubra quem é o dono da pasta antes de confiar no conteúdo.' 'Someone without permission may have changed it. Find out who owns the folder before trusting its content.') }
-    if ($estado.maquina -ne $env:COMPUTERNAME) { Exit-ComErro 'BACKUP_OTHER_MACHINE' $(if ($script:Ingles) { "Backup $($Registro.Nome) belongs to another machine ($($estado.maquina))." } else { "O backup $($Registro.Nome) é de outra máquina ($($estado.maquina))." }) `
-            (Select-Texto 'Restaure na máquina de origem. Os valores de uma não servem para a outra.' 'Restore it on the machine it came from. The values of one do not fit the other.') }
     $catalogo = Read-Catalogo $estado.perfil
-    Write-Registro 'RESTORE' 'marco' $(if ($script:Ingles) { "Restoring backup $($Registro.Nome)" } else { "Restaurando o backup $($Registro.Nome)" }) ([ordered]@{ backup = $Registro.Nome; result = 'started' })
-    $script:Saida.mudou = $true; $script:Saida.reiniciar = $true; $script:Saida.backup = $Registro.Nome
+    Write-Registro 'RESTORE' 'marco' "$(Select-Texto 'Desfazendo' 'Undoing') $(Format-Aplicacao $Registro)" ([ordered]@{ backup = $Registro.Foto; run = $Registro.Nome; result = 'started' })
+    $script:Saida.mudou = $true; $script:Saida.reiniciar = $true; $script:Saida.backup = $Registro.Foto
     $falhas = 0; $secedit = @(); $comErro = @{}; $resultados = @{}
     foreach ($i in @($estado.itens)) {
         $rotulo = "$($i.chave)$(if ($i.tipo -eq 'registro') { '\' + $i.nome })"
@@ -2447,10 +2808,10 @@ function Restore-Backup {
         catch {
             $falhas++
             $comErro[$i.controle] = Get-CausaErro $_
-            Write-Erro $comErro[$i.controle] 'CONTROL' "$($i.controle) $rotulo" ([ordered]@{ control = $i.controle; backup = $Registro.Nome })
+            Write-Erro $comErro[$i.controle] 'CONTROL' "$($i.controle) $rotulo" ([ordered]@{ control = $i.controle; backup = $Registro.Foto })
         }
     }
-    $null = Write-PoliticaSeguranca $secedit $Registro.Pasta 'restaurar'
+    $null = Write-PoliticaSeguranca $secedit $Registro.Pasta $Registro.Rotulo
     if ($secedit) {
         $agora = Read-PoliticaSeguranca (Join-Path (Get-PastaTrabalho) 'politica-local.inf')
         foreach ($m in $secedit) {
@@ -2462,13 +2823,13 @@ function Restore-Backup {
                     Codigo = 'NOT_PERSISTED'; Motivo = (Select-Texto 'O valor antigo foi gravado, mas não ficou.' 'The old value was written, but it did not stay.'); Onde = 'Restore-Backup'; Detalhe = (Select-Texto "$($m.chave): esperado '$($m.novo)', ficou '$lido'" "$($m.chave): expected '$($m.novo)', found '$lido'")
                     Solucao = (Select-Texto 'Outra ferramenta manda neste item. Rode gpresult /h gpo.html e procure a GPO.' 'Another tool controls this item. Run gpresult /h gpo.html and look for the GPO.')
                 }
-                Write-Erro $comErro[$m.controle] 'CONTROL' $m.controle ([ordered]@{ control = $m.controle; backup = $Registro.Nome })
+                Write-Erro $comErro[$m.controle] 'CONTROL' $m.controle ([ordered]@{ control = $m.controle; backup = $Registro.Foto })
             }
         }
     }
 
     # Apaga só as chaves que o ArmorW criou e que voltaram a ficar vazias
-    $arquivoChaves = Join-Path $Registro.Pasta 'chaves-criadas.txt'
+    $arquivoChaves = $Registro.Chaves
     if (Test-Path -LiteralPath $arquivoChaves) {
         foreach ($chave in @(Get-Content -LiteralPath $arquivoChaves -Encoding UTF8 | Sort-Object -Property Length -Descending)) {
             $caminho = ConvertTo-CaminhoRegistro $chave
@@ -2478,19 +2839,19 @@ function Restore-Backup {
         }
     }
     $script:CacheChave = @{}
-    if ($falhas -eq 0) { Set-Content -LiteralPath (Join-Path $Registro.Pasta 'restaurado.txt') -Value (Get-Date -Format 's') -Encoding UTF8 }
+    if ($falhas -eq 0) { Set-Content -LiteralPath $Registro.Marca -Value (Get-Date -Format 's') -Encoding UTF8 }
     foreach ($id in @($estado.itens | ForEach-Object { $_.controle } | Select-Object -Unique)) {
         # A falha já foi registrada, com o motivo
         if ($comErro.ContainsKey($id)) { $resultados[$id] = @{ Resultado = 'Falhou'; Detalhe = "$($comErro[$id].Motivo) $($comErro[$id].Solucao)" }; continue }
-        $resultados[$id] = @{ Resultado = 'Restaurado'; Detalhe = (Select-Texto "Voltou ao valor do backup $($Registro.Nome)." "Back to the value of backup $($Registro.Nome).") }
-        Write-Registro 'CONTROL' 'info' (Select-Texto "Voltou ao que era: $id" "Back to what it was: $id") ([ordered]@{ control = $id; backup = $Registro.Nome; result = 'success' })
+        $resultados[$id] = @{ Resultado = 'Restaurado'; Detalhe = (Select-Texto "Voltou ao valor de antes do Apply de $(Format-Carimbo $Registro.Nome)." "Back to the value from before the Apply of $(Format-Carimbo $Registro.Nome).") }
+        Write-Registro 'CONTROL' 'info' (Select-Texto "Voltou ao que era: $id" "Back to what it was: $id") ([ordered]@{ control = $id; backup = $Registro.Foto; result = 'success' })
     }
-    Write-Registro 'RESTORE' $(if ($falhas) { 'erro' } else { 'marco' }) $(if ($script:Ingles) { "Backup $($Registro.Nome): $falhas item(s) not restored" } else { "Backup $($Registro.Nome): $falhas item(ns) não voltaram" }) ([ordered]@{ backup = $Registro.Nome; result = $(if ($falhas) { 'failure' } else { 'success' }) })
+    Write-Registro 'RESTORE' $(if ($falhas) { 'erro' } else { 'marco' }) "$(Format-Aplicacao $Registro): $falhas $(Select-Texto 'item(ns) não voltaram' 'item(s) not restored')" ([ordered]@{ backup = $Registro.Foto; run = $Registro.Nome; result = $(if ($falhas) { 'failure' } else { 'success' }) })
     return @{ Falhas = $falhas; Resultados = $resultados }
 }
 
 # A máquina antes ou depois da restauração, para o relatório. Não conseguir ler não pode impedir a volta.
-function Get-Foto {
+function Get-Leitura {
     param($Catalogo)
     try { return @(Get-Avaliacao $Catalogo.controles (Get-PastaTrabalho)) }
     catch {
@@ -2502,40 +2863,49 @@ function Get-Foto {
 
 function Invoke-Restauracao {
     param([string]$Escolhido, $Catalogo)
-    $lista = @(Get-ListaBackup)
-    if (-not $lista) { Write-Tela (Select-Texto "Nenhum backup para restaurar em $BackupPath." "No backup to restore in $BackupPath."); return $true }
+    $todas = @(Get-ListaFoto)
+    $lista = @($todas | Where-Object { $_.Aplicacoes })
+    if (-not $lista) { Write-Tela (Select-Texto 'Nenhuma aplicação do ArmorW está valendo nesta máquina: não há o que desfazer.' 'No ArmorW change is in effect on this machine: there is nothing to undo.'); return $true }
+    # O Check feito depois do último Apply guarda a máquina já alterada: voltar para ele não desfaria nada
     if ($Escolhido -eq 'latest') { $Escolhido = $lista[0].Nome }
-    if (-not $Escolhido -and $Yes) { Exit-ComErro 'BACKUP_NOT_CHOSEN' (Select-Texto 'Falta dizer qual backup restaurar.' 'The backup to restore was not given.') (Select-Texto 'Acrescente -Backup latest, para o último, ou -Backup com o nome da pasta.' 'Add -Backup latest, for the last one, or -Backup with the folder name.') }
+    if (-not $Escolhido -and $Yes) { Exit-ComErro 'BACKUP_NOT_CHOSEN' (Select-Texto 'Falta dizer para qual Check voltar.' 'The Check to go back to was not given.') (Select-Texto 'Acrescente -Backup latest, para o Check anterior ao último Apply, ou -Backup com o nome da pasta.' 'Add -Backup latest, for the Check before the last Apply, or -Backup with the folder name.') }
     if (-not $Escolhido) {
         Write-Tela ''
         for ($i = 0; $i -lt $lista.Count; $i++) {
-            Write-Tela $(if ($script:Ingles) { "  [$($i + 1)] $($lista[$i].Nome)  levels: $(@($lista[$i].Estado.niveis | ForEach-Object { Get-Nome $_ }) -join ', ')  items: $(@($lista[$i].Estado.itens).Count)" } else { "  [$($i + 1)] $($lista[$i].Nome)  níveis: $(@($lista[$i].Estado.niveis) -join ', ')  itens: $(@($lista[$i].Estado.itens).Count)" })
+            Write-Tela "  [$($i + 1)] $(Format-Foto $lista[$i]). $(Select-Texto 'Desfaz' 'Undoes'): $(@($lista[$i].Aplicacoes | ForEach-Object { Format-Aplicacao $_ }) -join '; ')"
         }
-        $r = Read-Host (Select-Texto 'Qual backup restaurar? (número, Enter cancela)' 'Which backup to restore? (number, Enter cancels)')
+        if ($lista.Count -gt 1) { Write-Tela (Select-Texto '  Voltar para um mais antigo desfaz também o que está acima dele.' '  Going back to an older one also undoes what is listed above it.') }
+        $r = Read-Host (Select-Texto 'Voltar para qual? (número, Enter cancela)' 'Go back to which one? (number, Enter cancels)')
         if ($r -notmatch '^\d+$' -or [int]$r -lt 1 -or [int]$r -gt $lista.Count) { Write-Tela (Select-Texto 'Cancelado.' 'Cancelled.'); $script:Cancelado = $true; return $true }
         $Escolhido = $lista[[int]$r - 1].Nome
     }
-    if (-not @($lista | Where-Object { $_.Nome -eq $Escolhido })) { Exit-ComErro 'BACKUP_NOT_FOUND' (Select-Texto "O backup $Escolhido não existe ou já foi restaurado." "Backup $Escolhido does not exist or was already restored.") $(if ($script:Ingles) { "Available: $(@($lista | ForEach-Object { $_.Nome }) -join ', ')." } else { "Disponíveis: $(@($lista | ForEach-Object { $_.Nome }) -join ', ')." }) }
-    # Um backup guarda só o que aquela execução mudou: para voltar a ele, os mais novos saem antes
-    $fila = @($lista | Where-Object { $_.Nome -ge $Escolhido })
-    if ($fila.Count -gt 1) { Write-Tela $(if ($script:Ingles) { "$($fila.Count - 1) more recent run(s) will be undone too, from the newest to the oldest." } else { "Vou desfazer também $($fila.Count - 1) aplicação(ões) mais recente(s), da mais nova para a mais antiga." }) }
-    if (-not $Yes -and (Read-Host $(if ($script:Ingles) { "Restore $(@($fila | ForEach-Object { $_.Nome }) -join ', ')? Type RESTORE" } else { "Restaurar $(@($fila | ForEach-Object { $_.Nome }) -join ', ')? Digite RESTORE" })) -cne 'RESTORE') { Write-Tela (Select-Texto 'Cancelado.' 'Cancelled.'); $script:Cancelado = $true; return $true }
-    $antes = @(Get-Foto $Catalogo)
-    $resultados = @{}; $feitos = @(); $falhas = 0
+    $destino = $todas | Where-Object { $_.Nome -eq $Escolhido -and -not $_.Superada } | Select-Object -First 1
+    if (-not $destino) { Exit-ComErro 'BACKUP_NOT_FOUND' (Select-Texto "O backup $Escolhido não existe ou já foi restaurado." "Backup $Escolhido does not exist or was already restored.") $(if ($script:Ingles) { "Available: $(@($lista | ForEach-Object { $_.Nome }) -join ', ')." } else { "Disponíveis: $(@($lista | ForEach-Object { $_.Nome }) -join ', ')." }) }
+    # Para voltar a uma foto, tudo o que veio depois dela sai antes, da mudança mais nova para a mais antiga
+    $fila = @($lista | Where-Object { $_.Nome -ge $Escolhido } | ForEach-Object { $_.Aplicacoes })
+    if (-not $fila) { Write-Tela "$(Format-Foto $destino): $(Select-Texto 'nada foi aplicado depois dele, então não há o que desfazer.' 'nothing was applied after it, so there is nothing to undo.')"; return $true }
+    Write-Tela "$(Select-Texto 'Volto para' 'Going back to'): $(Format-Foto $destino)."
+    Write-Tela "$(Select-Texto 'O que será desfeito' 'What will be undone'): $(@($fila | ForEach-Object { Format-Aplicacao $_ }) -join '; ')."
+    foreach ($b in $fila) { Assert-Backup $b }
+    if (-not $Yes -and (Read-Host (Select-Texto 'Para restaurar, digite RESTORE' 'To restore, type RESTORE')) -cne 'RESTORE') { Write-Tela (Select-Texto 'Cancelado.' 'Cancelled.'); $script:Cancelado = $true; return $true }
+    $antes = @(Get-Leitura $Catalogo)
+    $resultados = @{}; $falhas = 0
     foreach ($b in $fila) {
         $volta = Restore-Backup $b
         foreach ($id in $volta.Resultados.Keys) { $resultados[$id] = $volta.Resultados[$id] }
-        $feitos += $b.Nome
         $falhas = $volta.Falhas
-        if ($falhas) { Write-Tela $(if ($script:Ingles) { "Backup $($b.Nome): $falhas item(s) not restored. Stopped here." } else { "Backup $($b.Nome): $falhas item(ns) não voltaram. Parei aqui." }) -Erro; break }
-        Write-Tela $(if ($script:Ingles) { "Backup $($b.Nome) restored." } else { "Backup $($b.Nome) restaurado." }) -ForegroundColor Green
+        if ($falhas) { Write-Tela $(if ($script:Ingles) { "$(Format-Aplicacao $b): $falhas item(s) not restored. Stopped here." } else { "$(Format-Aplicacao $b): $falhas item(ns) não voltaram. Parei aqui." }) -Erro; break }
+        Write-Tela "$(Select-Texto 'Desfeito' 'Undone'): $(Format-Aplicacao $b)." -ForegroundColor Green
     }
-    $depois = @(if ($antes) { Get-Foto $Catalogo })
+    $script:Saida.backup = $destino.Nome
+    # As fotos mais novas mostram uma máquina que não existe mais: o próximo Apply não pode anotar nelas
+    if (-not $falhas) { foreach ($f in $todas) { if ($f.Dados -and $f.Nome -gt $Escolhido) { Set-Content -LiteralPath (Join-Path $f.Pasta 'superada.txt') -Value (Get-Date -Format 's') -Encoding UTF8 } } }
+    $depois = @(if ($antes) { Get-Leitura $Catalogo })
     if ($depois) {
         $script:Saida.adesao_antes = (Get-Adesao $antes).Pct; $script:Saida.adesao = (Get-Adesao $depois).Pct; $script:Saida.adesao_proprios = (Get-Adesao $depois -Proprios).Pct
         Write-Tela "$(Select-Texto 'Adesão à baseline:' 'Baseline compliance:') $(Get-Evolucao (Get-Adesao $antes) (Get-Adesao $depois))." -ForegroundColor Cyan
-        Export-Relatorio $antes $depois $resultados $Catalogo (Join-Path $BackupPath "$(Get-Date -Format 'yyyyMMdd-HHmmss')-Restore.xlsx") ($feitos -join ', ')
     }
+    Save-Execucao -Agora $depois -Antes $antes -Resultados $resultados -Catalogo $Catalogo
     if ($falhas) { return $false }
     Write-Tela (Select-Texto 'Reinicie a máquina para tudo valer. Controles com trava UEFI não voltam pelo registro.' 'Restart the machine for everything to take effect. Controls with a UEFI lock do not come back through the registry.')
     return $true
@@ -2566,16 +2936,17 @@ function Read-Opcao {
 }
 
 function Read-Acao {
-    $guardados = @(Get-ListaBackup)
+    $aplicadas = @(Get-ListaFoto | ForEach-Object { $_.Aplicacoes })
+    $volta = if (-not $aplicadas) { Select-Texto 'nada para desfazer por enquanto' 'nothing to undo yet' }
+    else { Select-Texto "desfazer o que foi aplicado. O último foi $(Format-Aplicacao $aplicadas[0])" "undo what was applied. The last one was $(Format-Aplicacao $aplicadas[0])" }
     Write-Tela ''
     Write-Tela (Select-Texto 'O que você quer fazer?' 'What do you want to do?') -ForegroundColor Cyan
-    Write-Tela (Select-Texto '  [1] Analyze    analisar: o que pode quebrar nesta máquina' '  [1] Analyze    what may break on this machine')
-    Write-Tela (Select-Texto '  [2] Simulate   simular: o que mudaria, sem mudar nada' '  [2] Simulate   what would change, without changing anything')
-    Write-Tela (Select-Texto '  [3] Check      verificar: a adesão à baseline e o que falta' '  [3] Check      baseline compliance and what is missing')
-    Write-Tela (Select-Texto '  [4] Apply      aplicar: todos os controles de um nível ou só os que você marcar' '  [4] Apply      every control of a level or only the ones you select')
-    Write-Tela $(if ($script:Ingles) { "  [5] Restore    $(if ($guardados) { "$($guardados.Count) backup(s), the last one is $($guardados[0].Nome)" } else { 'no backup yet' })" } else { "  [5] Restore    restaurar: $(if ($guardados) { "$($guardados.Count) backup(s), o último é $($guardados[0].Nome)" } else { 'nenhum backup por enquanto' })" })
+    Write-Tela (Select-Texto '  [1] Check      verificar: mede a adesão e salva o backup. Comece por aqui' '  [1] Check      measure compliance and save the backup. Start here')
+    Write-Tela (Select-Texto '  [2] Analyze    analisar: o que mudaria e o que pode quebrar, sem mudar nada' '  [2] Analyze    what would change and what may break, without changing anything')
+    Write-Tela (Select-Texto '  [3] Apply      aplicar: todos os controles de um nível ou só os que você marcar' '  [3] Apply      every control of a level or only the ones you select')
+    Write-Tela "  [4] Restore    $(Select-Texto 'restaurar: ' '')$volta"
     Write-Tela (Select-Texto '  [0] Sair' '  [0] Exit')
-    return @{ '1' = 'Analyze'; '2' = 'Simulate'; '3' = 'Check'; '4' = 'Apply'; '5' = 'Restore' }["$(Read-Opcao (Select-Texto 'Opção' 'Option') '^[0-5]$')"]
+    return @{ '1' = 'Check'; '2' = 'Analyze'; '3' = 'Apply'; '4' = 'Restore' }["$(Read-Opcao (Select-Texto 'Opção' 'Option') '^[0-4]$')"]
 }
 
 function Read-Nivel {
@@ -2805,6 +3176,7 @@ function Confirm-Aplicacao {
         }
     }
     if (@($pend | Where-Object { $_.Controle.nivel -ne 'baixo' })) { Write-Tela (Select-Texto 'Para saber o que pode quebrar nesta máquina, rode antes o Analyze.' 'To know what may break on this machine, run Analyze first.') -ForegroundColor Yellow }
+    Show-Volta $Perfil
     Show-PontoRestauracao
     if ($script:Interativo) { Show-ComandoEscolha $Avaliacao $Tudo $SoNiveis $Perfil }
     Show-Aviso
@@ -2855,14 +3227,14 @@ function Invoke-Principal {
     elseif ($Yes -and $Action -eq 'Menu') { $erro = (Select-Texto 'Sem perguntas não há modo interativo: diga a ação com -Action.' 'Without questions there is no interactive mode: say the action with -Action.') }
     elseif ($Action -eq 'Menu' -and ($Full -or $soNiveis -or $soIds -or $Backup)) { $erro = (Select-Texto 'Diga também a ação, com -Action. Para escolher na tela, rode sem parâmetros.' 'Say the action too, with -Action. To choose on the screen, run it without parameters.') }
     elseif ($Action -eq 'Apply' -and -not $Full -and -not $soNiveis -and -not $soIds) { $erro = (Select-Texto 'Diga o que aplicar com -Level, -Control ou -Full.' 'Say what to apply with -Level, -Control or -Full.') }
-    elseif ($ExportGpo -and $Action -notin 'Simulate', 'Apply') { $erro = (Select-Texto 'Use -ExportGpo com -Action Simulate ou -Action Apply. No modo interativo, ele pergunta.' 'Use -ExportGpo with -Action Simulate or -Action Apply. Interactive mode asks about it.') }
+    elseif ($ExportGpo -and $Action -notin 'Analyze', 'Apply') { $erro = (Select-Texto 'Use -ExportGpo com -Action Analyze ou -Action Apply. No modo interativo, ele pergunta.' 'Use -ExportGpo with -Action Analyze or -Action Apply. Interactive mode asks about it.') }
     if ($erro) { Write-Recusa 'BAD_PARAMETER' $erro (Select-Texto 'Rode Get-Help .\ArmorW.ps1 -Detailed para ver os parâmetros.' 'Run Get-Help .\ArmorW.ps1 -Detailed to see the parameters.'); return 2 }
 
     if (-not (Show-Requisito @(Test-Requisito $perfilEscolhido))) { return 2 }
     $catalogo = Read-Catalogo $perfilEscolhido
     Write-Tela "$(Select-Texto 'Controles:' 'Controls: ') $($catalogo.controles.Count), $(Select-Texto 'para' 'for') $($catalogo.nome)"
     if ($perfilEscolhido -ne $sistema.Perfil) {
-        Write-Tela $(if ($script:Ingles) { "  [warning] You chose the controls for $($catalogo.nome), which is not this system. Some controls and values may not fit here: simulate first and compare with your scanner." } else { "  [aviso] Você escolheu os controles do $($catalogo.nome), que não é este sistema. Alguns controles e valores podem não servir aqui: simule antes e compare com o seu scanner." }) -ForegroundColor Yellow
+        Write-Tela $(if ($script:Ingles) { "  [warning] You chose the controls for $($catalogo.nome), which is not this system. Some controls and values may not fit here: run Analyze first and compare with your scanner." } else { "  [aviso] Você escolheu os controles do $($catalogo.nome), que não é este sistema. Alguns controles e valores podem não servir aqui: rode antes o Analyze e compare com o seu scanner." }) -ForegroundColor Yellow
     }
     Initialize-PastaBackup
     Initialize-Log
@@ -2885,7 +3257,8 @@ function Invoke-Rodada {
     Clear-Saida $Acao $Perfil
     $script:ModoFull = [bool]$Full
     $script:UltimoErro = ''
-    $comeco = Get-Date
+    $script:Comeco = Get-Date
+    $script:Escolha = ''; $script:Fora = @(); $script:NoHistorico = $false
     Write-Registro 'START' 'marco' $(if ($script:Ingles) { "Start: $Acao, $(if ($script:Interativo) { 'from interactive mode' } else { 'from parameters' })" } else { "Início: $Acao, $(if ($script:Interativo) { 'pelo modo interativo' } else { 'por parâmetros' })" }) ([ordered]@{
             version = $script:Versao; source = $(if ($script:Interativo) { 'menu' } else { 'parameters' }); user = "$env:USERDOMAIN\$env:USERNAME"; profile = $Perfil
             language = $(Select-Texto 'pt-BR' 'en-US'); powershell = "$($PSVersionTable.PSVersion)"; language_mode = "$($ExecutionContext.SessionState.LanguageMode)"
@@ -2896,12 +3269,16 @@ function Invoke-Rodada {
         catch {
             Write-Erro (Get-CausaErro $_)
             $codigo = 1
+            if ($script:Saida.mudou -and -not $script:NoHistorico) { Save-Execucao -Catalogo $Catalogo -Parou }
         }
     }
     finally {
         # O Ctrl+C não passa pelo catch, só por aqui: o registro precisa dizer que parou no meio
         $s = $script:Saida
+        if ($null -eq $codigo -and $s.mudou -and -not $script:NoHistorico) { Save-Execucao -Catalogo $Catalogo -Parou -SoGuardar }
         if ($null -eq $codigo) { $resultado = 'interrupted' } elseif ($script:Cancelado) { $resultado = 'cancelled' } else { $resultado = @('success', 'failure', 'refused')[$codigo] }
+        # Em erro a pasta fica: há mensagem que manda abrir um arquivo dela
+        if ($resultado -ne 'failure') { Clear-PastaTrabalho }
         $textos = @{
             success = (Select-Texto 'sem falha' 'no failures'); failure = (Select-Texto 'com falha' 'with failures'); cancelled = (Select-Texto 'cancelado, nada foi alterado' 'cancelled, nothing was changed'); refused = (Select-Texto 'recusado, nada foi alterado' 'refused, nothing was changed')
             interrupted = $(if ($s.mudou) { (Select-Texto 'interrompido no meio das mudanças. Rode o Check e, se precisar, restaure o backup' 'interrupted in the middle of the changes. Run Check and, if needed, restore the backup') } else { (Select-Texto 'interrompido, nada foi alterado' 'interrupted, nothing was changed') })
@@ -2910,7 +3287,7 @@ function Invoke-Rodada {
         Write-Registro 'END' $(if ($resultado -in 'success', 'cancelled') { 'marco' } else { 'erro' }) $(if ($script:Ingles) { "End: $Acao, $($textos[$resultado])" } else { "Fim: $Acao, $($textos[$resultado])" }) ([ordered]@{
                 result = $resultado; code = $(if ($null -eq $codigo) { 130 } else { $codigo }); changed = $s.mudou; error = $(if ($resultado -in 'failure', 'refused') { $script:UltimoErro })
                 applied = $(if ($contado) { $s.aplicados }); failed = $(if ($contado) { $s.falhas }); adherence_before = $s.adesao_antes; adherence = $s.adesao
-                backup = $s.backup; report = $s.relatorio; seconds = [int]((Get-Date) - $comeco).TotalSeconds
+                backup = $s.backup; report = $s.relatorio; seconds = [int]((Get-Date) - $script:Comeco).TotalSeconds
             })
     }
     return $codigo
@@ -2924,7 +3301,7 @@ function Invoke-Acao {
     $escolhidos = @(Select-Controle $Catalogo $SoNiveis $SoIds @(Split-Lista $Exclude) | ForEach-Object { $_.id })
     $tudo = @(Get-Avaliacao $Catalogo.controles (Get-PastaTrabalho))
     Show-Resumo $tudo
-    if ($script:Interativo) {
+    if ($script:Interativo -and $Acao -ne 'Check') {
         $SoNiveis = @(Read-Nivel $tudo)
         if (-not $SoNiveis) { $script:Cancelado = $true; return 0 }
         $script:ModoFull = $SoNiveis.Count -eq $script:Niveis.Count
@@ -2932,7 +3309,7 @@ function Invoke-Acao {
     $avaliacao = @($tudo | Where-Object { $escolhidos -contains $_.Controle.id -and (-not $SoNiveis -or $SoNiveis -contains $_.Controle.nivel) })
     $pendentes = @($avaliacao | Where-Object { $_.Situacao -eq 'Pendente' })
 
-    if ($Acao -ne 'Analyze' -and ($script:Interativo -or $Acao -ne 'Check')) { Write-Tela ''; Show-Mudanca $avaliacao }
+    if ($Acao -ne 'Check') { Write-Tela ''; Show-Mudanca $avaliacao }
     if ($script:Interativo -and $Acao -eq 'Apply' -and $pendentes) {
         $marcados = @(Read-Marcado $pendentes)
         if (-not $marcados) { $script:Cancelado = $true; return 0 }
@@ -2950,32 +3327,40 @@ function Invoke-Acao {
     $script:Saida.adesao = (Get-Adesao $tudo).Pct; $script:Saida.adesao_proprios = (Get-Adesao $tudo -Proprios).Pct
     $script:Saida.pendentes = $pendentes.Count
     $script:Saida.corrigir_a_mao = @($avaliacao | Where-Object { $_.Situacao -eq 'Corrigir à mão' }).Count
-    $relatorio = Join-Path $BackupPath "$(Get-Date -Format 'yyyyMMdd-HHmmss')-$Acao.xlsx"
+    # Como esta execução aparece no relatório do dia: "Apply Low", "Apply Full", "Apply 18.4.2, 18.4.3"
+    if ($Acao -ne 'Check') {
+        $script:Fora = $fora
+        $script:Escolha = if ($script:ModoFull) { 'Full' } elseif ($SoIds.Count -gt 3) { Select-Texto "$($SoIds.Count) controles" "$($SoIds.Count) controls" } elseif ($SoIds) { $SoIds -join ', ' } else { @($SoNiveis | ForEach-Object { $script:NiveisIngles[$_] }) -join ', ' }
+    }
 
     if ($Acao -eq 'Check') {
-        Export-Relatorio $tudo @() @{} $Catalogo $relatorio
+        $foto = Save-Foto $tudo $Perfil
+        $script:Saida.backup = $foto.Nome
+        Write-Tela ''
+        if ($foto.Nova) { Write-Tela (Select-Texto "Backup salvo em $($foto.Pasta)" "Backup saved to $($foto.Pasta)") -ForegroundColor Green }
+        else { Write-Tela (Select-Texto "Nada mudou desde o último Check. O backup continua valendo: $($foto.Pasta)" "Nothing changed since the last Check. The backup is still valid: $($foto.Pasta)") -ForegroundColor Green }
+        Write-Tela (Select-Texto '  Se algo der errado depois do Apply, o Restore volta a máquina para este ponto.' '  If something goes wrong after Apply, Restore brings the machine back to this point.')
+        Save-Execucao -Agora $tudo -Catalogo $Catalogo -FotoNova:$foto.Nova
         Show-Proximo $tudo
         return 0
     }
     if ($Acao -eq 'Analyze') {
-        Invoke-Analise $pendentes $Catalogo $relatorio
+        if ($script:ModoFull -and $pendentes) { Show-AvisoFull $pendentes }
+        $fichas = @(if ($pendentes) { Invoke-Analise $pendentes } else { Write-Tela (Select-Texto 'Nada a mudar.' 'Nothing to change.') })
+        Save-Execucao -Agora $tudo -Fichas $fichas -Catalogo $Catalogo
+        if (Confirm-ModeloGpo) { Export-ModeloGpo $avaliacao $Catalogo }
+        Write-Tela (Select-Texto 'Nada foi alterado.' 'Nothing was changed.') -ForegroundColor Cyan
         return 0
     }
-    if ($Acao -eq 'Simulate' -or -not $pendentes) {
-        $seriam = @{}
-        foreach ($a in $pendentes) { $seriam[$a.Controle.id] = @{ Resultado = 'Seria aplicado'; Detalhe = (Select-Texto 'Simulação: nada foi alterado.' 'Simulation: nothing was changed.') } }
-        Export-Relatorio $tudo @() $seriam $Catalogo $relatorio
-    }
-    if (Confirm-ModeloGpo) { Export-ModeloGpo $avaliacao $Catalogo ($relatorio -replace "$Acao\.xlsx$", 'GPO.xml') }
-    if (-not $pendentes) { Write-Tela (Select-Texto 'Nada a mudar.' 'Nothing to change.'); return 0 }
-    if ($Acao -eq 'Simulate') {
-        if ($script:ModoFull) { Show-AvisoFull $pendentes }
-        Write-Tela (Select-Texto 'Simulação: nada foi alterado.' 'Simulation: nothing was changed.') -ForegroundColor Cyan
+    if (Confirm-ModeloGpo) { Export-ModeloGpo $avaliacao $Catalogo }
+    if (-not $pendentes) {
+        Write-Tela (Select-Texto 'Nada a mudar.' 'Nothing to change.')
+        Save-Execucao -Agora $tudo -Catalogo $Catalogo
         return 0
     }
     switch (Confirm-Aplicacao $avaliacao $tudo $SoNiveis $Perfil) {
         'nao' { Write-Tela (Select-Texto 'Cancelado. Nada foi alterado.' 'Cancelled. Nothing was changed.'); $script:Cancelado = $true; return 0 }
-        'risco' { Write-Recusa 'RISK_NOT_ACCEPTED' (Select-Texto 'Há controle crítico na seleção, e sem perguntas ele exige o aceite do risco. Nada foi alterado.' 'There is a critical control in the selection, and without questions it requires accepting the risk. Nothing was changed.') (Select-Texto 'Leia o risco de cada um no Simulate e, se concordar, acrescente -AcceptRisk.' 'Read the risk of each one in Simulate and, if you agree, add -AcceptRisk.'); return 2 }
+        'risco' { Write-Recusa 'RISK_NOT_ACCEPTED' (Select-Texto 'Há controle crítico na seleção, e sem perguntas ele exige o aceite do risco. Nada foi alterado.' 'There is a critical control in the selection, and without questions it requires accepting the risk. Nothing was changed.') (Select-Texto 'Leia o risco de cada um no Analyze e, se concordar, acrescente -AcceptRisk.' 'Read the risk of each one in Analyze and, if you agree, add -AcceptRisk.'); return 2 }
     }
     if (Invoke-Aplicacao $avaliacao $tudo $Perfil $Catalogo) { return 0 } else { return 1 }
 }

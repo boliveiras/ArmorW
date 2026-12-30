@@ -36,13 +36,24 @@ powershell.exe -ExecutionPolicy Bypass -File .\ArmorW.ps1
 
 Ele abre um menu. Você escolhe a ação, o nível e, na hora de aplicar, marca os controles com as setas e o espaço. A ordem que recomendo:
 
-1. **Check**: a foto de hoje, com a porcentagem de adesão à baseline. Só lê.
-2. **Analyze**: procura quem usa o que vai mudar e sugere o que deixar de fora. Só lê.
-3. **Simulate**: cada valor atual e o novo, sem mudar nada.
-4. **Apply**: faz o backup e muda só o que está pendente. Reinicie e use a máquina por alguns dias.
-5. **Restore**: volta ao que era. Teste a volta antes de precisar dela.
+1. **Check**: mede a adesão à baseline e salva o backup da máquina como ela está. É a garantia de que dá para voltar.
+2. **Analyze**: mostra o valor de hoje e o novo de cada controle, procura quem usa o que vai mudar e sugere o que deixar de fora. Não muda nada.
+3. **Apply**: aplica o que você escolheu. Reinicie e use a máquina por alguns dias.
+4. **Restore**: volta a máquina para o Check. Teste a volta antes de precisar dela.
+
+O Apply não cria backup, ele usa o do Check. Se você esquecer o Check, ele salva um antes de mudar qualquer coisa e avisa.
 
 Antes de aplicar, crie um ponto de restauração do Windows. O script lembra você disso e mostra o comando.
+
+### Um nível por vez
+
+O Restore volta para um Check e desfaz tudo o que foi aplicado depois dele. Para poder desfazer só o último nível, rode um Check antes de cada um:
+
+```
+Check → Apply baixo → reinicia → Check → Apply médio → reinicia → Check
+```
+
+Assim, se o médio der problema, o Restore tira só o médio e o baixo continua. Sem o Check do meio, os dois saem juntos.
 
 ## Para automatizar
 
@@ -62,8 +73,8 @@ Se a automação baixa o script do GitHub, troque `main` no endereço pelo códi
 
 Tudo fica em `C:\Temp\Hardening`:
 
-- **Um relatório em Excel por execução**, com a data no nome. O do Check mostra como a máquina está. O do Apply compara como estava com como ficou, por exemplo: "subiu de 61,0% para 83,5%".
-- **O backup** de cada aplicação, em uma pasta com a data.
+- **Um relatório em Excel por dia**, com a máquina e a data no nome: `MAQUINA-30-12-2026.xlsx`. Cada execução entra no mesmo arquivo, com a hora, o que foi feito e como a adesão mudou, por exemplo: "7,1% → 28,6%". Se ele estiver aberto no Excel, o script avisa e atualiza na próxima execução. Nada se perde.
+- **O backup** de cada Check, em uma pasta com a data e a hora.
 - **O `execution.log`**, em formato syslog (RFC 5424). Cada erro traz um código, o motivo e o que fazer.
 - **Um modelo de GPO em XML, se você quiser** (`-ExportGpo`, ou responda sim no menu). É um guia com o caminho, o nome e o valor de cada política escolhida, para criar a GPO no AD do seu jeito. O AD não importa esse arquivo direto.
 
