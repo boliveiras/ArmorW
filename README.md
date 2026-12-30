@@ -18,7 +18,17 @@ Cada controle tem um nível de **impacto**: o risco de quebrar algo ao aplicar. 
 
 ## Como usar
 
-Baixe o [`ArmorW.ps1`](ArmorW.ps1), abra o PowerShell como administrador e rode:
+Abra o PowerShell como administrador e cole. Isto baixa a versão mais nova para `C:\armor` e já abre o script:
+
+```powershell
+mkdir C:\armor -Force | Out-Null
+irm https://raw.githubusercontent.com/boliveiras/ArmorW/main/ArmorW.ps1 -OutFile C:\armor\ArmorW.ps1
+powershell.exe -ExecutionPolicy Bypass -File C:\armor\ArmorW.ps1
+```
+
+O atalho `irm | iex` não funciona aqui: o script precisa estar salvo em um arquivo.
+
+A máquina não acessa o GitHub? Baixe o [`ArmorW.ps1`](ArmorW.ps1) em outra, copie e rode na pasta dele:
 
 ```powershell
 powershell.exe -ExecutionPolicy Bypass -File .\ArmorW.ps1
@@ -43,6 +53,8 @@ powershell.exe -ExecutionPolicy Bypass -File .\ArmorW.ps1 -Action Apply -Level L
 ```
 
 Com `-Silent` ele não pergunta nada, responde uma linha de JSON e termina com `0` (certo), `1` (algum controle falhou) ou `2` (falta requisito ou o parâmetro está errado). Usar `-Silent` ou `-Yes` vale como aceite do aviso de responsabilidade. Nível crítico e `-Full` pedem também `-AcceptRisk`.
+
+Se a automação baixa o script do GitHub, troque `main` no endereço pelo código do commit que você testou. Assim uma versão nova não entra sem você saber.
 
 `Get-Help .\ArmorW.ps1 -Full` explica todos os parâmetros.
 
