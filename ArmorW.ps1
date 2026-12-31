@@ -137,7 +137,7 @@ if ('ã'.Length -ne 1 -and -not (Test-Path -Path 'variable:script:Relido')) {
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$script:Versao = '0.14.0'
+$script:Versao = '0.14.1'
 
 # Português no Windows em português, inglês em qualquer outro; -Language escolhe na mão.
 $script:Ingles = if ($Language -eq 'Auto') { $PSUICulture -notlike 'pt*' } else { $Language -eq 'en-US' }
@@ -412,7 +412,13 @@ function Get-SistemaLocal {
         $perfil = "$papel$(@{ '9600' = '2012'; '14393' = '2016'; '17763' = '2019'; '20348' = '2022' }["$build"])"
         if (@($script:Perfis.Keys) -notcontains $perfil) { $perfil = '' }
     }
-    return @{ Papel = $papel; Build = $build; Nome = $nome; Perfil = $perfil }
+    # Core, CoreN, CoreSingleLanguage e CoreCountrySpecific são os nomes internos do Windows Home
+    return @{ Papel = $papel; Build = $build; Nome = $nome; Perfil = $perfil; Home = $papel -eq 'w' -and "$(Get-Campo $windows 'EditionID' '')" -like 'Core*' }
+}
+
+# No Home o valor é gravado e o Check o encontra, mas a Microsoft não dá suporte a política de grupo nesta edição.
+function Get-AvisoHome {
+    return (Select-Texto 'Windows Home: nesta edição, parte das políticas pode não ter efeito. O ArmorW confere o valor gravado, então a proteção real pode ser menor que a adesão.' 'Windows Home: in this edition, some policies may have no effect. ArmorW checks the saved value, so the real protection may be lower than the compliance.')
 }
 
 # Os controles deste Windows, tirados da tabela que está no fim do arquivo.
@@ -1404,9 +1410,10 @@ function Format-ResumoDia {
 
     $script:Unioes += 'D6:E6', 'F6:G6'
     if ($Evoluiu) {
+        # O começo do dia é guardado com uma casa. Sem arredondar o de agora, igual a igual sairia "+0,0%".
         $estava = & $fracao $porNivel['todos'].Antes
         $xml += Format-Linha 5 @(Format-Celula 'B5' 10 (Select-Texto 'NO COMEÇO DO DIA' 'START OF THE DAY'); Format-Celula 'D5' 10 (Select-Texto 'AGORA' 'NOW'); Format-Celula 'F5' 10 (Select-Texto 'EVOLUÇÃO, EM PONTOS' 'CHANGE, IN POINTS')) 16
-        $xml += Format-Linha 6 @(Format-Celula 'B6' 9 $estava "G$total"; Format-Celula 'D6' 9 $geral "H$total"; Format-Celula 'F6' 28 ($geral - $estava) "H$total-G$total") 38
+        $xml += Format-Linha 6 @(Format-Celula 'B6' 9 $estava "G$total"; Format-Celula 'D6' 9 $geral "H$total"; Format-Celula 'F6' 28 ((& $fracao $porNivel['todos'].Agora) - $estava) "ROUND(H$total,3)-G$total") 38
     }
     else {
         $xml += Format-Linha 5 @(Format-Celula 'B5' 10 (Select-Texto 'ADESÃO À BASELINE' 'BASELINE COMPLIANCE'); Format-Celula 'D5' 10 (Select-Texto 'CONFORMES' 'COMPLIANT'); Format-Celula 'F5' 10 (Select-Texto 'FALTA ATENDER' 'STILL MISSING')) 16
@@ -1796,6 +1803,12 @@ function Resolve-Conta {
     try { return "$(([System.Security.Principal.SecurityIdentifier]$Sid).Translate([System.Security.Principal.NTAccount]))" } catch { return $Sid }
 }
 
+# A que diretório esta máquina pertence. Conta corporativa só adicionada ao Windows não conta como Entra ID.
+function Get-Vinculo {
+    $entra = @(Get-ChildItem -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CloudDomainJoin\JoinInfo' -ErrorAction SilentlyContinue)
+    return @{ Dominio = [bool](Get-CimInstance -ClassName Win32_ComputerSystem).PartOfDomain; Entra = $entra.Count -gt 0 }
+}
+
 # Subchaves (ou a própria chave, com -Propria) de cada usuário com sessão aberta.
 function Get-ChaveUsuario {
     param([string]$Caminho, [switch]$Propria)
@@ -1950,6 +1963,7 @@ $script:Sinais = @(
     }
     @{ Titulo = (Select-Texto 'Kerberos com RC4' 'Kerberos with RC4'); Forte = $true; Alvos = '\\SupportedEncryptionTypes$'
         Ler = {
+            if (-not (Get-Vinculo).Dominio) { $script:Nota = (Select-Texto 'a máquina não está em um domínio' 'the machine is not in a domain'); return }
             if ((Get-SistemaLocal).Papel -ne 'dc') { throw (Select-Texto 'só o log do controlador de domínio mostra quem usa RC4' 'only the domain controller log shows who uses RC4') }
             Assert-Auditoria '{0CCE9240-69AE-11D9-BED3-505054503030}' 1 (Select-Texto 'tíquete de serviço Kerberos' 'Kerberos service ticket')
             $quem = @(Read-Evento 'Security' "*[System[(EventID=4769) and #DESDE#] and EventData[Data[@Name='TicketEncryptionType']='0x17']]" | ForEach-Object { $(if ($script:Ingles) { "$($_.Properties[2].Value) requested by $($_.Properties[0].Value)" } else { "$($_.Properties[2].Value) pedido por $($_.Properties[0].Value)" }) })
@@ -1984,7 +1998,13 @@ $script:Sinais = @(
                         if ($desativadas -contains $sid) { continue }
                         # Operadores de cópia e afins só importam se houver alguém dentro
                         if ($sid -match '^S-1-5-32-(547|548|549|550|551|555)$') {
-                            try { $membros = @(Get-LocalGroupMember -SID $sid -ErrorAction Stop).Count } catch { $membros = (Select-Texto 'não consegui contar os' 'an unknown number of') }
+                            try { $membros = @(Get-LocalGroupMember -SID $sid -ErrorAction Stop).Count }
+                            catch {
+                                # O Windows Home, por exemplo, não tem Operadores de cópia: sem grupo, ninguém perde nada.
+                                # No controlador de domínio esses grupos sempre existem, e a mesma resposta é só falha de leitura.
+                                if ("$($_.FullyQualifiedErrorId)" -like 'GroupNotFound*' -and (Get-SistemaLocal).Papel -ne 'dc') { continue }
+                                $membros = (Select-Texto 'não consegui contar os' 'an unknown number of')
+                            }
                             if ("$membros" -ne '0') { @{ Id = $a.Controle.id; Forte = $false; Texto = $(if ($script:Ingles) { "$(Resolve-Conta $sid) loses the right ($membros member(s))" } else { "$(Resolve-Conta $sid) perde o direito ($membros membro(s))" }) } }
                         }
                         # Todos, Usuários, Administradores e contas do sistema: é o próprio objetivo do controle
@@ -2117,8 +2137,9 @@ $script:Sinais = @(
     @{ Titulo = (Select-Texto 'LAPS antigo' 'Legacy LAPS'); Forte = $true; Alvos = '\\Policies\\LAPS\\'
         Ler = { if ((Read-ValorRegistro 'HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd' 'AdmPwdEnabled').Valor -eq 1) { (Select-Texto 'o LAPS antigo cuida da senha local; migre antes' 'legacy LAPS manages the local password; migrate first') } }
     }
-    @{ Titulo = (Select-Texto 'LAPS fora do domínio' 'LAPS outside a domain'); Forte = $false; Alvos = '\\Policies\\LAPS\\'
-        Ler = { if (-not (Get-CimInstance -ClassName Win32_ComputerSystem).PartOfDomain) { (Select-Texto 'a máquina não está no domínio, e o LAPS não teria onde guardar a senha' 'the machine is not in a domain, so LAPS would have nowhere to store the password') } }
+    @{ Titulo = (Select-Texto 'LAPS sem ter onde guardar a senha' 'LAPS with nowhere to store the password'); Forte = $false; Alvos = '\\Policies\\LAPS\\'
+        Fazer = (Select-Texto 'Exclua: sem domínio nem Entra ID, o LAPS não funciona nesta máquina.' 'Exclude it: without a domain or Entra ID, LAPS does not work on this machine.')
+        Ler = { $v = Get-Vinculo; if (-not $v.Dominio -and -not $v.Entra) { (Select-Texto 'a máquina não está em um domínio nem no Entra ID, e o LAPS não tem onde guardar a senha' 'the machine is not in a domain or in Entra ID, so LAPS has nowhere to store the password') } }
     }
 )
 
@@ -2132,7 +2153,7 @@ function Test-Alvo {
 function Get-Analise {
     param([object[]]$Pendentes)
     $fichas = [ordered]@{}
-    foreach ($a in $Pendentes) { $fichas[$a.Controle.id] = @{ Controle = $a.Controle; Fortes = @(); Indicios = @(); Falhas = @(); Limpos = @() } }
+    foreach ($a in $Pendentes) { $fichas[$a.Controle.id] = @{ Controle = $a.Controle; Fortes = @(); Indicios = @(); Falhas = @(); Limpos = @(); Fazer = '' } }
     foreach ($s in $script:Sinais) {
         $alvos = @($Pendentes | Where-Object { Test-Alvo $_.Controle $s.Alvos })
         if (-not $alvos) { continue }
@@ -2147,7 +2168,7 @@ function Get-Analise {
             foreach ($x in $meus) {
                 $forte = if ($x -is [hashtable]) { $x.Forte } else { $s.Forte }
                 $texto = if ($x -is [hashtable]) { $x.Texto } else { "$x" }
-                if ($forte) { $ficha.Fortes += $texto } else { $ficha.Indicios += $texto }
+                if ($forte) { $ficha.Fortes += $texto } else { $ficha.Indicios += $texto; $ficha.Fazer = "$($s['Fazer'])" }
             }
             if (-not $meus) { $ficha.Limpos += $(if ($script:Ingles) { "$($s.Titulo): nothing found$(if ($script:Nota) { " ($script:Nota)" })" } else { "$($s.Titulo): nada encontrado$(if ($script:Nota) { " ($script:Nota)" })" }) }
         }
@@ -2156,6 +2177,8 @@ function Get-Analise {
         $f = $fichas[$id]
         $f.Parecer = if ($f.Fortes) { 'Uso observado' } elseif ($f.Indicios) { 'Confirmar antes' } elseif ($f.Falhas) { 'Não verificado' }
         elseif ($f.Limpos) { 'Nenhum sinal' } elseif ($f.Controle.motivo) { 'Sem verificação automática' } else { 'Sem risco conhecido' }
+        # O conselho próprio do sinal só serve quando é ele que decide o parecer
+        if ($f.Parecer -ne 'Confirmar antes') { $f.Fazer = '' }
         $f
     }
 }
@@ -2170,6 +2193,7 @@ function Show-Analise {
         foreach ($f in $meus) {
             Write-Tela "  [$(Get-Nome $f.Controle.nivel)] $($f.Controle.id) $($f.Controle.titulo)" -ForegroundColor $script:Cores[$f.Controle.nivel]
             foreach ($t in @($f.Fortes) + @($f.Indicios)) { Write-Tela (Select-Texto "        Achei: $t" "        Found: $t") }
+            if ($f.Fazer) { Write-Tela (Select-Texto "        Faça: $($f.Fazer)" "        Do: $($f.Fazer)") }
             if ($f.Controle.motivo) { Write-Tela $(if ($script:Ingles) { "        Risk: $($f.Controle.motivo)" } else { "        Risco: $($f.Controle.motivo)" }) -ForegroundColor DarkGray }
         }
     }
@@ -2401,7 +2425,7 @@ function ConvertTo-Execucao {
                     [ordered]@{ id = $c.id; resultado = $Resultados[$c.id].Resultado; antes = & $lido $era[$c.id]; agora = & $lido $sera[$c.id]; porque = $Resultados[$c.id].Detalhe }
                 } })
         analise = @(foreach ($f in $Fichas) {
-                [ordered]@{ id = $f.Controle.id; parecer = $f.Parecer; atual = & $lido $sera[$f.Controle.id]; novo = & $novo $sera[$f.Controle.id]; evidencia = (@($f.Fortes) + @($f.Indicios)) -join ' | '; naoVerificado = @($f.Falhas) -join ' | '; verificado = @($f.Limpos) -join ' | ' }
+                [ordered]@{ id = $f.Controle.id; parecer = $f.Parecer; atual = & $lido $sera[$f.Controle.id]; novo = & $novo $sera[$f.Controle.id]; evidencia = (@($f.Fortes) + @($f.Indicios)) -join ' | '; naoVerificado = @($f.Falhas) -join ' | '; verificado = @($f.Limpos) -join ' | '; fazer = $f.Fazer }
             })
     }
 }
@@ -2549,7 +2573,9 @@ function Save-Dia {
     $analise = @(foreach ($p in $script:Pareceres) { foreach ($c in $Catalogo.controles) {
                 if (-not $analisado.ContainsKey($c.id) -or $analisado[$c.id].Ficha.parecer -ne $p) { continue }
                 $f = $analisado[$c.id].Ficha
-                & $nova 'Análise' $c @{ Hora = $analisado[$c.id].Hora; Parecer = $p; Resultado = "$($como[$c.id])"; ValorAnterior = $f.atual; ValorRecomendado = $f.novo; Evidencia = $f.evidencia; Verificado = $f.verificado; NaoVerificado = $f.naoVerificado; Recomendacao = $script:Dicas[$p] }
+                # Linha gravada pela 0.14.0 no mesmo dia não tem este campo
+                $fazer = Get-Campo $f 'fazer' ''
+                & $nova 'Análise' $c @{ Hora = $analisado[$c.id].Hora; Parecer = $p; Resultado = "$($como[$c.id])"; ValorAnterior = $f.atual; ValorRecomendado = $f.novo; Evidencia = $f.evidencia; Verificado = $f.verificado; NaoVerificado = $f.naoVerificado; Recomendacao = $(if ($fazer) { $fazer } else { $script:Dicas[$p] }) }
             } })
 
     # A adesão de cada nível no começo e no fim do dia
@@ -2584,8 +2610,10 @@ function Save-Dia {
             if ($q) { @{ Nivel = $n; Quantos = $q; Comando = Get-Comando "-Action Apply -Level $($script:NiveisIngles[$n])" } }
         })
     $olhados = @($execucoes | Where-Object { $_.acao -eq 'analyze' } | Select-Object -Last 1)
+    $sistema = Get-SistemaLocal
     $sobre = @(
-        "$(Select-Texto 'Máquina' 'Machine')|$env:COMPUTERNAME, $((Get-SistemaLocal).Nome)"
+        "$(Select-Texto 'Máquina' 'Machine')|$env:COMPUTERNAME, $($sistema.Nome)"
+        if ($sistema.Home) { "$(Select-Texto 'Edição' 'Edition')|$(Get-AvisoHome)" }
         (Select-Texto 'Baseline|Hardening customizado, com base no CIS' 'Baseline|Customized hardening, based on CIS')
         if ($olhados) { Select-Texto "Logs do Analyze|últimos $($olhados[0].dias) dia(s)" "Analyze logs|last $($olhados[0].dias) day(s)" }
         (Select-Texto "Versão|ArmorW $script:Versao, em homologação: uso em produção ainda não validado" "Version|ArmorW $script:Versao, under testing: not validated for production use yet")
@@ -3216,6 +3244,7 @@ function Invoke-Principal {
     Write-Tela "ArmorW $script:Versao - $(Select-Texto 'hardening customizado para Windows, com base no CIS' 'customized Windows hardening, based on CIS')" -ForegroundColor Cyan
     Write-Tela (Select-Texto 'Em homologação: uso em produção ainda não validado.' 'Under testing: not validated for production use yet.') -ForegroundColor Yellow
     Write-Tela "$(Select-Texto 'Máquina:  ' 'Machine:  ') $env:COMPUTERNAME, $($sistema.Nome), build $($sistema.Build)"
+    if ($sistema.Home) { Write-Tela "  $(Select-Texto '[aviso]' '[warning]') $(Get-AvisoHome)" -ForegroundColor Yellow }
     # Parâmetro errado aparece antes de qualquer coisa ser criada
     $soNiveis = @(Split-Lista $Level | ForEach-Object { $pedido = $_; $interno = @($script:Niveis | Where-Object { $script:NiveisIngles[$_] -eq $pedido }); if ($interno) { $interno[0] } else { $pedido } })
     $soIds = @(Split-Lista $Control)

@@ -93,6 +93,8 @@ Relatórios e logs têm nome de máquina e contas. Não publique.
 
 O script reconhece o sistema sozinho e para se não houver controles para ele. Além desses, traz alguns controles próprios (`P.x`), como o registro completo do PowerShell, que não entram na conta da adesão.
 
+No Windows 11 Home, parte das políticas pode não ter efeito. O ArmorW confere o valor gravado, então a proteção real pode ser menor que a adesão. Ele avisa quando a máquina é Home.
+
 Precisa do PowerShell 5.1 e funciona também em Constrained Language Mode. As mensagens saem em português ou inglês, conforme o Windows.
 
 Até agora, só o Windows 11 foi testado em máquina de verdade. Nos servidores, os testes foram simulados.
