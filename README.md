@@ -93,6 +93,8 @@ Relatórios e logs têm nome de máquina e contas. Não publique.
 
 O script reconhece o sistema sozinho e para se não houver controles para ele. Além desses, traz alguns controles próprios (`P.x`), como o registro completo do PowerShell, que não entram na conta da adesão.
 
+Alguns controles são por usuário, como os de notificação na tela de bloqueio. Eles valem para quem está com sessão aberta na hora do Apply. O Restore devolve os valores mesmo de quem já saiu.
+
 No Windows 11 Home, parte das políticas pode não ter efeito. O ArmorW confere o valor gravado, então a proteção real pode ser menor que a adesão. Ele avisa quando a máquina é Home.
 
 Precisa do PowerShell 5.1 e funciona também em Constrained Language Mode. As mensagens saem em português ou inglês, conforme o Windows.

@@ -137,7 +137,7 @@ if ('ã'.Length -ne 1 -and -not (Test-Path -Path 'variable:script:Relido')) {
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$script:Versao = '0.14.1'
+$script:Versao = '0.14.2'
 
 # Português no Windows em português, inglês em qualquer outro; -Language escolhe na mão.
 $script:Ingles = if ($Language -eq 'Auto') { $PSUICulture -notlike 'pt*' } else { $Language -eq 'en-US' }
@@ -626,9 +626,11 @@ function Read-Auditoria {
     return $mapa
 }
 
-function Get-UsuarioCarregado {
+# Quem está com sessão aberta. Programa de backup ou de limpeza também carrega o registro de quem não está, e esses
+# somem a qualquer momento: não entram na conta nem são mudados. O Windows cria Volatile Environment só no logon.
+function Get-UsuarioComSessao {
     return @(Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue |
-            ForEach-Object { $_.PSChildName } | Where-Object { $_ -match '^S-1-(5-21|12-1)-[\d-]+$' })
+            ForEach-Object { $_.PSChildName } | Where-Object { $_ -match '^S-1-(5-21|12-1)-[\d-]+$' -and (Test-Path -LiteralPath "Registry::HKEY_USERS\$_\Volatile Environment") })
 }
 
 # --- avaliação ------------------------------------------------------------------------------
@@ -825,7 +827,7 @@ function Get-Contexto {
     return @{
         Politica = Read-PoliticaSeguranca (Join-Path $Pasta 'politica-local.inf')
         Auditoria = Read-Auditoria (Join-Path $Pasta 'auditoria.csv')
-        Usuarios = Get-UsuarioCarregado
+        Usuarios = Get-UsuarioComSessao
         Parametros = $parametros
     }
 }
@@ -2591,7 +2593,9 @@ function Save-Dia {
             $adesao = if (-not $r -or $null -eq $r.agora) { '-' } elseif ($null -ne $r.antes) { "$(Format-Pct $r.antes) → $(Format-Pct $r.agora)" } else { Format-Pct $r.agora }
             & $nova 'Execuções' $null @{ Hora = $e.hora; Acao = "$($script:NomesAcao[$e.acao]) $($e.escolha)".Trim(); PorQue = Format-Execucao $e; Resultado = $adesao; Backup = $(if ($e.acao -eq 'apply' -and $e.foto) { $e.foto } else { '-' }) }
         })
-    $soma = { param([string]$Qual, [string]$Um, [string]$Varios) $q = @($mudancas | Where-Object { $_.Resultado -eq $Qual }).Count; if ($q) { Format-Quantidade $q $Um $Varios } }
+    # Conta controles, e não aplicações: quem foi aplicado duas vezes no dia entra uma vez, e vale como ficou
+    $ficou = @{}; foreach ($m in $mudancas) { $ficou[$m.Numero] = $m.Resultado }
+    $soma = { param([string]$Qual, [string]$Um, [string]$Varios) $q = @($ficou.Values | Where-Object { $_ -eq $Qual }).Count; if ($q) { Format-Quantidade $q $Um $Varios } }
     $partes = @(
         & $soma 'Aplicado' (Select-Texto 'aplicado' 'applied') (Select-Texto 'aplicados' 'applied')
         & $soma 'Falhou' (Select-Texto 'com falha' 'failed') (Select-Texto 'com falha' 'failed')
@@ -2803,13 +2807,81 @@ function Assert-Backup {
             (Select-Texto 'Restaure na máquina de origem. Os valores de uma não servem para a outra.' 'Restore it on the machine it came from. The values of one do not fit the other.') }
 }
 
+# O arquivo de registro de uma conta desta máquina. Vazio quando a conta ou a pasta dela foi apagada.
+function Get-PerfilFechado {
+    param([string]$Sid)
+    $chave = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Sid"
+    if (-not (Test-Path -LiteralPath $chave)) { return '' }
+    $arquivo = Join-Path (Get-ItemProperty -LiteralPath $chave).ProfileImagePath 'NTUSER.DAT'
+    if (Test-Path -LiteralPath $arquivo) { return $arquivo }
+    return ''
+}
+
+# O dado no formato do arquivo .reg. Texto vai em hexadecimal: aspas, barra e acento chegam como eram.
+function ConvertTo-DadoReg {
+    param([string]$Tipo, $Valor)
+    if ($Tipo -eq 'REG_DWORD') { return 'dword:{0:x8}' -f [int]$Valor }
+    if ($Tipo -eq 'REG_BINARY') { return 'hex:' + (@($Valor | ForEach-Object { '{0:x2}' -f [int]$_ }) -join ',') }
+    if ($Tipo -eq 'REG_QWORD') {
+        $hexa = '{0:x16}' -f [long]$Valor
+        return 'hex(b):' + (@(foreach ($i in 14, 12, 10, 8, 6, 4, 2, 0) { $hexa.Substring($i, 2) }) -join ',')
+    }
+    # Cada texto termina em zero, e a lista toda termina em mais um
+    $texto = if ($Tipo -eq 'REG_MULTI_SZ') { (@($Valor | Where-Object { $_ } | ForEach-Object { "$_`0" }) -join '') + "`0" } else { "$Valor`0" }
+    $bytes = foreach ($letra in $texto.ToCharArray()) { $n = [int]$letra; '{0:x2}' -f ($n % 256); '{0:x2}' -f [int](($n - $n % 256) / 256) }
+    return "hex($(@{ REG_SZ = 1; REG_EXPAND_SZ = 2; REG_MULTI_SZ = 7 }[$Tipo])):$($bytes -join ',')"
+}
+
+# Devolve os valores de quem não está com sessão aberta: abre o arquivo de registro da pessoa, grava e fecha.
+# Só o reg.exe mexe nele, porque o PowerShell deixaria a chave aberta e o arquivo ficaria preso. O nome é outro, e não
+# o da conta, para a pessoa não encontrar o lugar dela ocupado se entrar bem nessa hora.
+function Restore-PerfilFechado {
+    param([string]$Sid, [string]$Arquivo, [object[]]$Itens, [string[]]$Criadas)
+    $aberto = "ArmorW-$Sid"
+    # Já aberto é sobra de uma vez em que não deu para fechar: serve
+    $r = Invoke-Nativo 'reg.exe' @('query', "HKEY_USERS\$aberto")
+    if ($r.Codigo -ne 0) { $r = Invoke-Nativo 'reg.exe' @('load', "HKU\$aberto", $Arquivo) }
+    if ($r.Codigo -ne 0) {
+        Exit-ComErro 'USER_PROFILE' $(if ($script:Ingles) { "The owner of these settings is not signed in, and their profile could not be opened (reg.exe, code $($r.Codigo))." } else { "O dono destas configurações não está com sessão aberta, e não consegui abrir o perfil dele (reg.exe, código $($r.Codigo))." }) `
+        (Select-Texto 'Outro programa pode estar com o perfil aberto: espere alguns minutos e restaure de novo. Se continuar, peça que a pessoa entre no Windows e tente outra vez.' 'Another program may have the profile open: wait a few minutes and restore again. If it still fails, ask the person to sign in to Windows and try once more.')
+    }
+    try {
+        $linhas = @('Windows Registry Editor Version 5.00') + @(foreach ($i in $Itens) {
+                ''
+                "[$($i.chave -replace '^HKU\\S-1-[\d-]+', "HKEY_USERS\$aberto")]"
+                "`"$($i.nome -replace '\\', '\\' -replace '"', '\"')`"=$(if ($i.existia) { ConvertTo-DadoReg $i.tipoAnterior $i.anterior } else { '-' })"
+            })
+        $importar = Join-Path (Get-PastaTrabalho) 'perfil.reg'
+        Set-Content -LiteralPath $importar -Value $linhas -Encoding Unicode
+        $r = Invoke-Nativo 'reg.exe' @('import', $importar)
+        if ($r.Codigo -ne 0) { Exit-ComErro 'USER_PROFILE_WRITE' $(if ($script:Ingles) { "Could not write to the profile of an account that is not signed in (reg.exe, code $($r.Codigo))." } else { "Não consegui gravar no perfil de uma conta sem sessão aberta (reg.exe, código $($r.Codigo))." }) `
+            (Select-Texto 'Outro programa pode estar com o perfil aberto: espere alguns minutos e restaure de novo. Se continuar, peça que a pessoa entre no Windows e tente outra vez.' 'Another program may have the profile open: wait a few minutes and restore again. If it still fails, ask the person to sign in to Windows and try once more.') }
+        # Apaga só as chaves que o ArmorW criou e que voltaram a ficar vazias
+        foreach ($chave in @($Criadas | Sort-Object -Property Length -Descending)) {
+            $chave = $chave -replace '^HKU\\S-1-[\d-]+', "HKEY_USERS\$aberto"
+            $dentro = Invoke-Nativo 'reg.exe' @('query', $chave)
+            if ($dentro.Codigo -eq 0 -and -not @($dentro.Saida | Where-Object { $_.Trim() -and $_.Trim() -ne $chave })) { $null = Invoke-Nativo 'reg.exe' @('delete', $chave, '/f') }
+        }
+    }
+    finally {
+        # O antivírus pode estar lendo o arquivo: insiste um pouco
+        foreach ($espera in 200, 400, 800, 1600, 0) {
+            $r = Invoke-Nativo 'reg.exe' @('unload', "HKU\$aberto")
+            if ($r.Codigo -eq 0) { break }
+            Start-Sleep -Milliseconds $espera
+        }
+        if ($r.Codigo -ne 0) { Exit-ComErro 'USER_PROFILE_STUCK' $(if ($script:Ingles) { "The profile of an account that is not signed in could not be closed (reg.exe, code $($r.Codigo))." } else { "Não consegui fechar o perfil de uma conta sem sessão aberta (reg.exe, código $($r.Codigo))." }) `
+            (Select-Texto 'Reinicie a máquina antes que essa pessoa entre no Windows. Sem isso, ela pode receber um perfil temporário.' 'Restart the machine before that person signs in to Windows. Otherwise they may get a temporary profile.') }
+    }
+}
+
 function Restore-Backup {
     param($Registro)
     $estado = $Registro.Estado
     $catalogo = Read-Catalogo $estado.perfil
     Write-Registro 'RESTORE' 'marco' "$(Select-Texto 'Desfazendo' 'Undoing') $(Format-Aplicacao $Registro)" ([ordered]@{ backup = $Registro.Foto; run = $Registro.Nome; result = 'started' })
     $script:Saida.mudou = $true; $script:Saida.reiniciar = $true; $script:Saida.backup = $Registro.Foto
-    $falhas = 0; $secedit = @(); $comErro = @{}; $resultados = @{}
+    $falhas = 0; $secedit = @(); $comErro = @{}; $resultados = @{}; $semSessao = [ordered]@{}
     foreach ($i in @($estado.itens)) {
         $rotulo = "$($i.chave)$(if ($i.tipo -eq 'registro') { '\' + $i.nome })"
         try {
@@ -2817,10 +2889,8 @@ function Restore-Backup {
             (Select-Texto 'O arquivo de backup foi alterado ou é de outra versão do ArmorW. Confira o item à mão.' 'The backup file was changed or comes from another ArmorW version. Check the item manually.') }
             if ($i.tipo -eq 'registro') {
                 if ($i.chave -match '^HKU\\(S-1-[\d-]+)\\' -and -not (Test-Path -LiteralPath "Registry::HKEY_USERS\$($Matches[1])")) {
-                    $perfilUsuario = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($Matches[1])"
-                    if (-not (Test-Path -LiteralPath $perfilUsuario)) { continue }  # perfil apagado: não há o que devolver
-                    Exit-ComErro 'USER_NOT_SIGNED_IN' (Select-Texto 'O dono desta configuração não está com sessão aberta.' 'The owner of this setting is not signed in.') `
-            (Select-Texto 'Peça que a pessoa entre no Windows e restaure de novo.' 'Ask the person to sign in to Windows and restore again.')
+                    $semSessao[$Matches[1]] = @($semSessao[$Matches[1]] | Where-Object { $_ }) + $i  # uma conta por vez, logo abaixo
+                    continue
                 }
                 $script:CacheChave = @{}
                 if ($i.existia) {
@@ -2837,6 +2907,24 @@ function Restore-Backup {
             $falhas++
             $comErro[$i.controle] = Get-CausaErro $_
             Write-Erro $comErro[$i.controle] 'CONTROL' "$($i.controle) $rotulo" ([ordered]@{ control = $i.controle; backup = $Registro.Foto })
+        }
+    }
+    $arquivoChaves = $Registro.Chaves
+    $criadas = @(if (Test-Path -LiteralPath $arquivoChaves) { Get-Content -LiteralPath $arquivoChaves -Encoding UTF8 })
+    foreach ($sid in @($semSessao.Keys)) {
+        $dela = $semSessao[$sid]
+        try {
+            $arquivo = Get-PerfilFechado $sid
+            if (-not $arquivo) { continue }  # perfil apagado: não há o que devolver
+            Restore-PerfilFechado $sid $arquivo $dela @($criadas | Where-Object { $_ -like "HKU\$sid\*" })
+            Write-Registro 'USER_PROFILE' 'info' (Select-Texto "Conta sem sessão aberta: $($dela.Count) item(ns) devolvido(s) no perfil dela" "Account not signed in: $($dela.Count) item(s) restored in its profile") ([ordered]@{ account = $sid; items = $dela.Count; result = 'success' })
+        }
+        catch {
+            $falhas += $dela.Count
+            $causa = Get-CausaErro $_
+            $ids = @($dela | ForEach-Object { $_.controle } | Select-Object -Unique)
+            foreach ($id in $ids) { $comErro[$id] = $causa }
+            Write-Erro $causa 'USER_PROFILE' "$sid, $($ids -join ', ')" ([ordered]@{ account = $sid; control = $ids -join ','; backup = $Registro.Foto })
         }
     }
     $null = Write-PoliticaSeguranca $secedit $Registro.Pasta $Registro.Rotulo
@@ -2857,14 +2945,11 @@ function Restore-Backup {
     }
 
     # Apaga só as chaves que o ArmorW criou e que voltaram a ficar vazias
-    $arquivoChaves = $Registro.Chaves
-    if (Test-Path -LiteralPath $arquivoChaves) {
-        foreach ($chave in @(Get-Content -LiteralPath $arquivoChaves -Encoding UTF8 | Sort-Object -Property Length -Descending)) {
-            $caminho = ConvertTo-CaminhoRegistro $chave
-            if (-not (Test-Path -LiteralPath $caminho)) { continue }
-            $item = Get-Item -LiteralPath $caminho
-            if ($item.ValueCount -eq 0 -and $item.SubKeyCount -eq 0) { Remove-Item -LiteralPath $caminho }
-        }
+    foreach ($chave in @($criadas | Sort-Object -Property Length -Descending)) {
+        $caminho = ConvertTo-CaminhoRegistro $chave
+        if (-not (Test-Path -LiteralPath $caminho)) { continue }
+        $item = Get-Item -LiteralPath $caminho
+        if ($item.ValueCount -eq 0 -and $item.SubKeyCount -eq 0) { Remove-Item -LiteralPath $caminho }
     }
     $script:CacheChave = @{}
     if ($falhas -eq 0) { Set-Content -LiteralPath $Registro.Marca -Value (Get-Date -Format 's') -Encoding UTF8 }
